@@ -10,7 +10,7 @@ class ConnectDialog(BaseDialog):
         parent: tk.Tk,
         servers: Dict,
         on_connect: Callable[[str, str, str, str, str, str], None],
-        on_save_config: Callable[[str, str, str, str, str, str], None]
+        on_save_config: Callable[[str, str, str, str, str, str, str], bool]
     ):
         super().__init__(parent, "连接到服务器", width=500, height=420, resizable=False)
         self.servers = servers
@@ -88,7 +88,7 @@ class ConnectDialog(BaseDialog):
     def _save_config(self):
         config_name = simpledialog.askstring("保存配置", "输入配置名称:", parent=self.dialog)
         if config_name:
-            self.on_save_config(
+            saved = self.on_save_config(
                 config_name,
                 self.server_ip_var.get(),
                 self.port_var.get(),
@@ -97,6 +97,9 @@ class ConnectDialog(BaseDialog):
                 self.share_name_var.get(),
                 self.smb_version_var.get()
             )
+            if saved is False:
+                messagebox.showerror("失败", f"配置 '{config_name}' 保存失败，请确认已解锁主密码且配置目录可写", parent=self.dialog)
+                return
             if self.saved_configs_cb:
                 self.saved_configs_cb["values"] = list(self.servers.keys())
             messagebox.showinfo("成功", f"配置 '{config_name}' 已保存", parent=self.dialog)

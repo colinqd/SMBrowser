@@ -1,11 +1,11 @@
 import json
 import os
 from typing import Dict, Optional
-from .security import SecurityManager
+from .security import SecurityManager, get_app_dir
 
 
 class Settings:
-    CONFIG_FILE = "smb_config.dat"
+    CONFIG_FILE = os.path.join(get_app_dir(), "smb_config.dat")
     _security_manager: Optional[SecurityManager] = None
 
     @classmethod
@@ -25,9 +25,17 @@ class Settings:
     @classmethod
     def unlock(cls, master_password: str) -> bool:
         try:
-            cls.get_security_manager().set_master_password(master_password)
+            security_manager = cls.get_security_manager()
+            security_manager.set_master_password(master_password)
+
+            if os.path.exists(cls.CONFIG_FILE):
+                with open(cls.CONFIG_FILE, "rb") as f:
+                    encrypted_data = f.read()
+                if encrypted_data:
+                    security_manager.decrypt_bytes(encrypted_data)
             return True
-        except:
+        except Exception:
+            cls.get_security_manager().lock()
             return False
 
     @classmethod
@@ -57,13 +65,12 @@ class Settings:
     @classmethod
     def change_master_password(cls, new_password: str) -> bool:
         try:
+            if not cls.is_unlocked():
+                return False
+
             old_servers = cls.load_servers()
-            
-            cls.reset_security()
-            cls.unlock(new_password)
-            
-            cls.save_servers(old_servers)
-            return True
+            cls.get_security_manager().set_master_password(new_password)
+            return cls.save_servers(old_servers)
         except Exception as e:
             print(f"修改主密码失败: {str(e)}")
             return False

@@ -9,7 +9,7 @@ class MasterPasswordDialog(BaseDialog):
         self,
         parent: tk.Tk,
         is_first_time: bool,
-        on_success: Callable[[str], None]
+        on_success: Callable[[str], bool]
     ):
         self.is_first_time = is_first_time
         self.on_success = on_success
@@ -76,8 +76,9 @@ class MasterPasswordDialog(BaseDialog):
             messagebox.showerror("错误", "两次输入的密码不一致", parent=self.dialog)
             return
         
+        if self.on_success(pwd) is False:
+            return
         self.result = pwd
-        self.on_success(pwd)
         self._on_close()
 
     def _do_unlock(self):
@@ -87,6 +88,7 @@ class MasterPasswordDialog(BaseDialog):
             messagebox.showerror("错误", "请输入主密码", parent=self.dialog)
             return
         
+        if self.on_success(pwd) is False:
+            return
         self.result = pwd
-        self.on_success(pwd)
         self._on_close()

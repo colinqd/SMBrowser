@@ -42,7 +42,7 @@ class SMBClientBrowser(TkinterDnD.Tk if DND_SUPPORT else tk.Tk):
 
         self.remote_path: str = "/"
         self.local_path: str = os.path.expanduser("~")
-        self.servers: Dict = Settings.load_servers()
+        self.servers: Dict = {}
         self.remote_tree_nodes: Dict[str, str] = {}
         self.local_tree_nodes: Dict[str, str] = {}
         self.local_sorted_column: str = ""
@@ -420,13 +420,20 @@ class SMBClientBrowser(TkinterDnD.Tk if DND_SUPPORT else tk.Tk):
 
     def _request_master_password(self, is_first_time: bool):
         if is_first_time:
-            Settings.unlock(SecurityManager.DEFAULT_MASTER_PASSWORD)
-            self.log_message("首次使用，已设置默认主密码")
+            if Settings.unlock(SecurityManager.DEFAULT_MASTER_PASSWORD):
+                self.servers = Settings.load_servers()
+                self.log_message("首次使用，已设置默认主密码")
+            else:
+                self.log_message("主密码初始化失败，配置将无法保存")
             return
             
-        def on_success(password: str):
-            Settings.unlock(password)
+        def on_success(password: str) -> bool:
+            if not Settings.unlock(password):
+                messagebox.showerror("错误", "主密码错误或配置文件损坏，无法解密已保存的配置", parent=self)
+                return False
+            self.servers = Settings.load_servers()
             self.log_message("主密码验证成功")
+            return True
 
         dialog = MasterPasswordDialog(self, is_first_time, on_success)
         dialog.show()
@@ -1167,7 +1174,8 @@ class SMBClientBrowser(TkinterDnD.Tk if DND_SUPPORT else tk.Tk):
         dialog.show()
 
     def save_connection_config(self, config_name: str, server_ip: str, port: str,
-                               username: str, password: str, share_name: str, smb_version: str):
+                               username: str, password: str, share_name: str, smb_version: str) -> bool:
+        previous_config = self.servers.get(config_name)
         self.servers[config_name] = {
             "server_ip": server_ip,
             "port": port,
@@ -1177,8 +1185,16 @@ class SMBClientBrowser(TkinterDnD.Tk if DND_SUPPORT else tk.Tk):
             "smb_version": smb_version
         }
         
-        Settings.save_servers(self.servers)
+        if not Settings.save_servers(self.servers):
+            if previous_config is None:
+                self.servers.pop(config_name, None)
+            else:
+                self.servers[config_name] = previous_config
+            self.log_message(f"配置保存失败: {config_name}")
+            return False
+
         self.log_message(f"配置已保存: {config_name}")
+        return True
 
     def connect_to_server(self, server_ip: str, port: str, username: str,
                        password: str, share_name: str, smb_version_choice: str):

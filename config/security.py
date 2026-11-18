@@ -1,4 +1,5 @@
 import os
+import sys
 import base64
 import hashlib
 from cryptography.fernet import Fernet
@@ -7,8 +8,15 @@ from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
 from typing import Optional
 
 
+def get_app_dir() -> str:
+    """返回程序所在目录，避免配置随启动时的工作目录漂移。"""
+    if getattr(sys, "frozen", False):
+        return os.path.dirname(os.path.abspath(sys.executable))
+    return os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
 class SecurityManager:
-    SALT_FILE = ".smb_salt"
+    SALT_FILE = os.path.join(get_app_dir(), ".smb_salt")
     ITERATIONS = 100000
     DEFAULT_MASTER_PASSWORD = "admin"
 
