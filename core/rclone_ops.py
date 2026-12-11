@@ -1,12 +1,8 @@
 import os
 import threading
-import time
-from typing import List, Tuple, Callable, Optional
+from typing import List, Tuple, Callable
 
-from .rclone_wrapper import (
-    RcloneWrapper, RcloneConfigManager, RcloneProgressParser,
-    RcloneProgress, get_rclone_path
-)
+from .rclone_wrapper import RcloneWrapper, RcloneConfigManager, RcloneProgressParser
 
 
 class RcloneFileOperations:
@@ -175,8 +171,6 @@ class RcloneFileOperations:
 
     def _upload_file(self, local_path: str, remote_path: str,
                      manager=None, task_id=None, item=None) -> bool:
-        filename = os.path.basename(local_path)
-
         local_size = os.path.getsize(local_path) if os.path.exists(local_path) else 0
         if manager and task_id and item and local_size > 0:
             manager.update_item_size(task_id, item, local_size)
@@ -210,8 +204,6 @@ class RcloneFileOperations:
 
     def _download_file(self, remote_path: str, local_path: str,
                        manager=None, task_id=None, item=None) -> bool:
-        filename = os.path.basename(local_path)
-
         local_dir = os.path.dirname(local_path)
         if local_dir:
             os.makedirs(local_dir, exist_ok=True)
@@ -245,8 +237,6 @@ class RcloneFileOperations:
 
     def _upload_directory(self, local_dir: str, remote_dir: str,
                           manager=None, task_id=None, item=None) -> bool:
-        dirname = os.path.basename(local_dir)
-
         def handle_stderr(line: str):
             progress = RcloneProgressParser.parse_line(line)
             if progress and progress.percentage > 0:
@@ -276,8 +266,6 @@ class RcloneFileOperations:
 
     def _download_directory(self, remote_dir: str, local_dir: str,
                             manager=None, task_id=None, item=None) -> bool:
-        dirname = os.path.basename(local_dir)
-
         os.makedirs(local_dir, exist_ok=True)
 
         def handle_stderr(line: str):

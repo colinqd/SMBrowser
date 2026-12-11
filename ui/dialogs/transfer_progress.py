@@ -1,10 +1,8 @@
 import tkinter as tk
 from tkinter import ttk, messagebox
-from typing import List, Dict, Optional, Callable
-import threading
+from typing import List, Dict, Optional
 import queue
 import time
-import os
 
 
 def _format_size(size_bytes):

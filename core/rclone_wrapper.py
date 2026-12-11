@@ -5,7 +5,7 @@ import sys
 import re
 import json
 import configparser
-from typing import Optional, Callable, List, Dict
+from typing import Optional, Callable
 
 from core.logger import get_logger
 

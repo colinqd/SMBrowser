@@ -1,7 +1,6 @@
 """UI 冒烟测试：无头构造主窗口，验证布局、调度链与拆分后的关键协作点。"""
 import os
 import sys
-import queue
 
 import pytest
 
