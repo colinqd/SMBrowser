@@ -296,6 +296,8 @@ class SMBClientBrowser(TkinterDnD.Tk if DND_SUPPORT else tk.Tk):
 
         self.remote_tree.bind("<<TreeviewOpen>>", self.on_remote_tree_expand)
         self.remote_tree.bind("<<TreeviewSelect>>", self.on_remote_tree_select)
+        self.remote_tree.bind("<Button-3>", self.show_remote_tree_context_menu)
+        self.remote_tree.bind("<Delete>", lambda e: self.delete_remote_tree_selection())
 
         remote_list_frame = ttk.Frame(remote_paned)
         remote_paned.add(remote_list_frame, weight=2)
@@ -1015,6 +1017,10 @@ class SMBClientBrowser(TkinterDnD.Tk if DND_SUPPORT else tk.Tk):
 
     def show_remote_context_menu(self, event):
         menu = Menu(self, tearoff=0)
+        row = self.remote_file_list.identify_row(event.y)
+        if row and row not in self.remote_file_list.selection():
+            self.remote_file_list.selection_set(row)
+            self.remote_file_list.focus(row)
         selected_items = self.remote_file_list.selection()
 
         if selected_items:
@@ -1023,6 +1029,28 @@ class SMBClientBrowser(TkinterDnD.Tk if DND_SUPPORT else tk.Tk):
             menu.add_command(label="删除", command=self.delete_remote_items)
             menu.add_separator()
         menu.add_command(label="刷新", command=self.load_remote_files)
+
+        try:
+            menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            menu.grab_release()
+
+    def show_remote_tree_context_menu(self, event):
+        row = self.remote_tree.identify_row(event.y)
+        if not row:
+            return
+
+        if row not in self.remote_tree.selection():
+            self.remote_tree.selection_set(row)
+            self.remote_tree.focus(row)
+
+        node_path = self.remote_tree_nodes.get(row, "")
+        menu = Menu(self, tearoff=0)
+        if node_path.startswith("/"):
+            menu.add_command(label="删除目录（含全部内容）", command=self.delete_remote_tree_selection)
+
+        if menu.index("end") is None:
+            return
 
         try:
             menu.tk_popup(event.x_root, event.y_root)
@@ -1202,7 +1230,7 @@ class SMBClientBrowser(TkinterDnD.Tk if DND_SUPPORT else tk.Tk):
             messagebox.showerror("错误", "请输入服务器地址")
             return
 
-        def on_connected(share_name_arg):
+        def handle_connected(share_name_arg):
             self.update_connection_status(True)
             self.update_status("连接成功")
             self.log_message("服务器连接成功")
@@ -1236,11 +1264,17 @@ class SMBClientBrowser(TkinterDnD.Tk if DND_SUPPORT else tk.Tk):
                 messagebox.showwarning("提示",
                     f"共享 '{share_name_arg}' 不存在！可用共享: {', '.join(self.conn_manager.available_shares)}")
 
-        def on_failed(message):
+        def handle_failed(message):
             self.update_connection_status(False)
             self.update_status(message)
             self.log_message(message)
             messagebox.showerror("连接失败", message)
+
+        def on_connected(share_name_arg):
+            self.task_queue.put(lambda: handle_connected(share_name_arg))
+
+        def on_failed(message):
+            self.task_queue.put(lambda: handle_failed(message))
 
         self.conn_manager.connect_async(
             server_ip, port, username, password, share_name, smb_version_choice,
@@ -1558,7 +1592,10 @@ class SMBClientBrowser(TkinterDnD.Tk if DND_SUPPORT else tk.Tk):
     def delete_remote_items(self):
         selected_items = self.remote_file_list.selection()
         if not selected_items:
-            messagebox.showwarning("警告", "请先选择要删除的文件或目录")
+            if self.remote_tree.selection():
+                self.delete_remote_tree_selection()
+            else:
+                messagebox.showwarning("警告", "请先选择要删除的文件或目录")
             return
 
         if not self.conn_manager.conn or not self.conn_manager.current_share:
@@ -1581,18 +1618,112 @@ class SMBClientBrowser(TkinterDnD.Tk if DND_SUPPORT else tk.Tk):
         if not messagebox.askyesno("确认删除", confirm_msg):
             return
 
+        failures = []
+
         def on_complete(success):
-            self.update_status("删除完成")
-            messagebox.showinfo("完成", f"成功删除 {success} 个项目")
-            self.load_remote_files()
+            self.task_queue.put(lambda: self._finish_remote_delete(success, list(failures)))
 
         def on_error(name, error):
-            self.log_message(f"删除失败[{name}]: {error}")
+            failures.append((name, error))
+
+        def on_log(message):
+            self.task_queue.put(lambda: self.log_message(message))
 
         self.file_ops.delete_remote_items_async(
             items_to_delete,
-            on_complete, on_error, self.log_message
+            on_complete, on_error, on_log
         )
+
+    def _finish_remote_delete(self, success, failures):
+        self.update_status("删除完成")
+        if failures:
+            detail = str(failures[0][1])
+            if len(detail) > 300:
+                detail = detail[:300] + "..."
+            messagebox.showwarning(
+                "删除完成",
+                f"成功删除 {success} 个项目，{len(failures)} 个失败。\n首个错误：\n{detail}"
+            )
+        else:
+            messagebox.showinfo("完成", f"成功删除 {success} 个项目")
+        self.load_remote_files()
+
+    def delete_remote_tree_selection(self):
+        selected = self.remote_tree.selection()
+        if not selected:
+            messagebox.showwarning("警告", "请先选择要删除的目录")
+            return
+
+        node_id = selected[0]
+        node_path = self.remote_tree_nodes.get(node_id, "")
+        if not node_path.startswith("/"):
+            messagebox.showwarning("提示", "请选择共享下的目录节点")
+            return
+
+        if not self.conn_manager.conn:
+            messagebox.showwarning("提示", "请先连接到服务器")
+            return
+
+        share_name = self._get_share_name_from_node(node_id)
+        if not share_name:
+            messagebox.showerror("错误", "无法确定该目录所属的共享")
+            return
+
+        dir_name = node_path.rstrip("/").split("/")[-1]
+        if not messagebox.askyesno("确认删除",
+                                   f"确定要删除目录 '{dir_name}' 及其全部内容吗？\n此操作不可恢复！"):
+            return
+
+        self.conn_manager.current_share = share_name
+
+        failures = []
+
+        def on_complete(success):
+            self.task_queue.put(
+                lambda: self._finish_remote_tree_delete(success, list(failures), node_id, node_path)
+            )
+
+        def on_error(name, error):
+            failures.append((name, error))
+
+        def on_log(message):
+            self.task_queue.put(lambda: self.log_message(message))
+
+        self.file_ops.delete_remote_items_async(
+            [(dir_name, node_path, True)],
+            on_complete, on_error, on_log
+        )
+
+    def _finish_remote_tree_delete(self, success, failures, node_id, node_path):
+        self.update_status("删除完成")
+        if failures:
+            detail = str(failures[0][1])
+            if len(detail) > 300:
+                detail = detail[:300] + "..."
+            messagebox.showerror(
+                "删除失败",
+                f"删除目录 '{failures[0][0]}' 失败：\n{detail}"
+            )
+        else:
+            messagebox.showinfo("完成", f"成功删除 {success} 个目录")
+        self._refresh_remote_tree_after_delete(node_id, node_path)
+        self.load_remote_files()
+
+    def _refresh_remote_tree_after_delete(self, deleted_node_id, deleted_path):
+        parent_node = self.remote_tree.parent(deleted_node_id)
+        parent_path = self.remote_tree_nodes.get(parent_node, "")
+        parent_component = "/".join(deleted_path.rstrip("/").split("/")[:-1]) or "/"
+
+        if self.remote_path == deleted_path or self.remote_path.startswith(deleted_path.rstrip("/") + "/"):
+            self.remote_path = parent_component
+            self.remote_path_entry.delete(0, "end")
+            self.remote_path_entry.insert(0, f"{self.conn_manager.current_share}{self.remote_path}")
+
+        if parent_node:
+            if parent_path.startswith("//SHARE//"):
+                self.populate_remote_share_node(parent_node, self.conn_manager.current_share)
+            elif parent_path.startswith("/"):
+                self.populate_remote_tree_node(parent_node, parent_path)
 
     def on_external_drop(self, event):
         if not self.conn_manager.conn or not self.conn_manager.current_share:
@@ -1713,10 +1844,17 @@ class SMBClientBrowser(TkinterDnD.Tk if DND_SUPPORT else tk.Tk):
         try:
             while True:
                 task = self.task_queue.get_nowait()
-                task()
+                try:
+                    task()
+                except Exception as e:
+                    try:
+                        self.log_message(f"界面任务执行失败: {e}")
+                    except Exception:
+                        pass
         except queue.Empty:
             pass
-        self.after(100, self.process_tasks)
+        finally:
+            self.after(100, self.process_tasks)
 
     def on_close(self):
         if self.conn_manager.conn:
