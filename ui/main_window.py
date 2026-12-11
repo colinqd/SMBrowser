@@ -3,6 +3,7 @@ from tkinter import ttk, messagebox, scrolledtext, Menu, simpledialog
 import os
 import datetime
 import queue
+import threading
 import shutil
 from typing import Optional, Dict
 
@@ -1079,12 +1080,16 @@ class SMBClientBrowser(TkinterDnD.Tk if DND_SUPPORT else tk.Tk):
             self.after(100, self.process_tasks)
 
     def _count_active_tasks(self) -> int:
-        """统计在途任务数：传输中的项目 + 后台删除等（通过活动线程粗略估计）。"""
+        """统计在途任务数：传输中的项目 + 在途远程删除批次。"""
         running = 0
         try:
             from ui.dialogs.transfer_progress import get_transfer_manager
             stats = get_transfer_manager().get_statistics()
             running = stats.get('running', 0)
+        except Exception:
+            pass
+        try:
+            running += self.coordinator.active_deletes()
         except Exception:
             pass
         return running
@@ -1094,17 +1099,24 @@ class SMBClientBrowser(TkinterDnD.Tk if DND_SUPPORT else tk.Tk):
         if active > 0:
             if not messagebox.askyesno(
                     "确认退出",
-                    f"仍有 {active} 个任务正在传输。\n现在退出将中断这些任务，可能导致传输不完整。\n\n确定要退出吗？"):
+                    f"仍有 {active} 个任务正在处理（传输/删除）。\n现在退出将中断这些任务，可能导致任务不完整。\n\n确定要退出吗？"):
                 return
             try:
                 self.rclone_ops.cancel()
             except Exception:
                 pass
-        if self.conn_manager.conn:
-            try:
-                self.conn_manager.disconnect()
-                self.log_message("连接已关闭")
-            except Exception as e:
-                logger.warning(f"断开连接异常（忽略）: {e}")
         logger.info("程序退出")
+        # 先销毁窗口结束 mainloop，绝不在 UI 线程等待 conn_lock：
+        # 后台批量删除会高频抢锁，UI 线程等待会被饿死冻结，
+        # 曾导致窗口被系统幽灵机制移除后进程长期滞留。
+        # 断开连接放到后台线程尽力执行；进程退出时 daemon 线程被终止，
+        # 未关闭的 SMB 会话由操作系统断开 TCP 后由服务器回收。
         self.destroy()
+        threading.Thread(target=self._shutdown_connection, daemon=True).start()
+
+    def _shutdown_connection(self):
+        try:
+            if self.conn_manager.conn:
+                self.conn_manager.disconnect()
+        except Exception as e:
+            logger.warning(f"退出时断开连接异常（忽略）: {e}")

@@ -11,6 +11,17 @@ logger = get_logger("connection")
 # 视为系统共享，自动选择时排除
 SYSTEM_SHARES = ("IPC$", "ADMIN$", "C$", "D$")
 
+# pysmb 网络操作超时（秒）：防止 NAS 卡死时 socket recv 无限阻塞、
+# 连接锁被永久占用，进而冻结 UI 或让"关闭窗口"永远等不到锁
+SMB_OP_TIMEOUT = 30
+# 连接锁获取超时（秒）：后台批量删除会高频抢锁，无超时的等待线程
+# 可能被长期饿死（曾导致关闭窗口时 UI 线程卡死、窗口消失但进程滞留）
+LOCK_TIMEOUT = 15
+
+
+class ConnectionBusyError(Exception):
+    """连接锁被其他长任务占用，本次操作未能执行。"""
+
 
 def resolve_share(shares: List[str], requested: str):
     """共享名解析（根本修复：绝不静默替换用户配置的共享）。
@@ -55,6 +66,19 @@ class SMBConnectionManager:
         self._connect_lock = threading.Lock()
         # 后台线程回调统一投递到主线程执行；未提供时原地调用（测试场景）
         self.ui_dispatch = ui_dispatch if ui_dispatch else (lambda fn, *a, **k: fn(*a, **k))
+        self._lock_timeout = LOCK_TIMEOUT
+
+    def _locked(self, lock, op, timeout: Optional[float] = None):
+        """带超时的锁保护执行：超时抛 ConnectionBusyError，绝不无限等待。"""
+        if timeout is None:
+            timeout = self._lock_timeout
+        if not lock.acquire(timeout=timeout):
+            raise ConnectionBusyError(
+                "服务器操作繁忙（可能有批量删除/传输进行中），请稍后重试")
+        try:
+            return op()
+        finally:
+            lock.release()
 
     def ensure_ready(self):
         if not self.conn or not self.is_connected:
@@ -237,6 +261,9 @@ class SMBConnectionManager:
         for attempt in range(self._retry_count):
             try:
                 return operation(*args, **kwargs)
+            except ConnectionBusyError:
+                # 锁忙重试只会成倍拉长等待（3×15s），立即向上报错由 UI 提示
+                raise
             except Exception as e:
                 last_error = e
                 if attempt < self._retry_count - 1:
@@ -252,8 +279,9 @@ class SMBConnectionManager:
             path = "/" + path
 
         def _list():
-            with self.conn_lock:
-                return self.conn.listPath(share, path)
+            return self._locked(
+                self.conn_lock,
+                lambda: self.conn.listPath(share, path, timeout=SMB_OP_TIMEOUT))
 
         try:
             return self._execute_with_retry(_list)
@@ -261,16 +289,21 @@ class SMBConnectionManager:
             error_msg = str(e)
             if "unpack requires a buffer" in error_msg:
                 try:
-                    with self.conn_lock:
-                        if path == "/" or path == "":
-                            return self.conn.listPath(share, "/*")
-                        search_pattern = path.rstrip("/") + "/*"
-                        return self.conn.listPath(share, search_pattern)
+                    if path == "/" or path == "":
+                        return self._locked(
+                            self.conn_lock,
+                            lambda: self.conn.listPath(share, "/*", timeout=SMB_OP_TIMEOUT))
+                    search_pattern = path.rstrip("/") + "/*"
+                    return self._locked(
+                        self.conn_lock,
+                        lambda: self.conn.listPath(share, search_pattern, timeout=SMB_OP_TIMEOUT))
                 except Exception as e2:
                     try:
                         parent_path = "/".join(path.rstrip("/").split("/")[:-1]) or "/"
-                        with self.conn_lock:
-                            return self.conn.listPath(share, parent_path.rstrip("/") + "/*")
+                        return self._locked(
+                            self.conn_lock,
+                            lambda: self.conn.listPath(
+                                share, parent_path.rstrip("/") + "/*", timeout=SMB_OP_TIMEOUT))
                     except:
                         pass
                     raise e2
@@ -308,8 +341,9 @@ class SMBConnectionManager:
             path = "/" + path
 
         def _create():
-            with self.conn_lock:
-                self.conn.createDirectory(share, path)
+            self._locked(
+                self.conn_lock,
+                lambda: self.conn.createDirectory(share, path, timeout=SMB_OP_TIMEOUT))
 
         self._execute_with_retry(_create)
 
@@ -320,8 +354,9 @@ class SMBConnectionManager:
             path = "/" + path
 
         def _delete():
-            with self.conn_lock:
-                self.conn.deleteDirectory(share, path)
+            self._locked(
+                self.conn_lock,
+                lambda: self.conn.deleteDirectory(share, path, timeout=SMB_OP_TIMEOUT))
 
         self._execute_with_retry(_delete)
 
@@ -332,8 +367,9 @@ class SMBConnectionManager:
             path = "/" + path
 
         def _delete():
-            with self.conn_lock:
-                self.conn.deleteFiles(share, path)
+            self._locked(
+                self.conn_lock,
+                lambda: self.conn.deleteFiles(share, path, timeout=SMB_OP_TIMEOUT))
 
         self._execute_with_retry(_delete)
 
@@ -346,8 +382,9 @@ class SMBConnectionManager:
             path = "/" + path
         
         def _store():
-            with self.transfer_lock:
-                return self.transfer_conn.storeFile(share, path, file_obj)
+            return self._locked(
+                self.transfer_lock,
+                lambda: self.transfer_conn.storeFile(share, path, file_obj, timeout=SMB_OP_TIMEOUT))
         
         try:
             return self._execute_with_retry(_store)
@@ -370,8 +407,9 @@ class SMBConnectionManager:
             path = "/" + path
         
         def _retrieve():
-            with self.transfer_lock:
-                return self.transfer_conn.retrieveFile(share, path, file_obj)
+            return self._locked(
+                self.transfer_lock,
+                lambda: self.transfer_conn.retrieveFile(share, path, file_obj, timeout=SMB_OP_TIMEOUT))
         
         try:
             return self._execute_with_retry(_retrieve)

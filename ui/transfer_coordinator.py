@@ -4,6 +4,7 @@
 由 main_window 注入的回调完成。
 """
 import os
+import threading
 from typing import Callable, List, Optional, Tuple
 
 from core.connection import SMBConnectionManager
@@ -28,6 +29,13 @@ class TransferCoordinator:
         # 高性能传输引擎由 main_window 在 rclone 初始化/连接成功时注入
         self.rclone_ops = None
         self.use_rclone = False
+        # 在途远程删除批次数：退出确认时需要把删除也算作活动任务
+        self._delete_lock = threading.Lock()
+        self._active_deletes = 0
+
+    def active_deletes(self) -> int:
+        with self._delete_lock:
+            return self._active_deletes
 
     def _engine(self):
         return self.rclone_ops if (self.use_rclone and self.rclone_ops) else None
@@ -150,6 +158,13 @@ class TransferCoordinator:
         """固定发起删除时的共享名，重连/切换共享不影响在途删除。
         on_complete(success, failures) 在 UI 线程回调。"""
         failures = []
+        with self._delete_lock:
+            self._active_deletes += 1
+
+        def _done(success):
+            with self._delete_lock:
+                self._active_deletes = max(0, self._active_deletes - 1)
+            on_complete(success, list(failures))
 
         def _err(name, error):
             clean = clean_error_text(error)
@@ -157,10 +172,7 @@ class TransferCoordinator:
             self._log(f"删除失败[{name}]: {clean}")
 
         self.file_ops.delete_remote_items_async(
-            items,
-            lambda success: on_complete(success, list(failures)),
-            _err, self._log,
-            share=share)
+            items, _done, _err, self._log, share=share)
 
 
 def clean_error_text(msg) -> str:
