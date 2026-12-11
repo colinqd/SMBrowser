@@ -93,10 +93,19 @@ def test_on_close_destroys_window_even_when_lock_held():
     """核心回归：删除持锁期间点关闭，窗口必须立刻销毁，进程可退出。"""
     from core.logger import setup_logging
     setup_logging()
+    import tkinter as tk
     from ui.main_window import SMBClientBrowser
     SMBClientBrowser._check_master_password = lambda self: None
 
-    app = SMBClientBrowser()
+    app = None
+    for attempt in range(4):
+        try:
+            app = SMBClientBrowser()
+            break
+        except tk.TclError:  # tkdnd.tcl 偶发被扫描锁定的环境噪声
+            if attempt == 3:
+                raise
+            time.sleep(1.0)
     app.conn_manager.conn = _FakeConn()
     app.conn_manager.is_connected = True
 

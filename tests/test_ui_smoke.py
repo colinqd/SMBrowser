@@ -1,6 +1,8 @@
 """UI 冒烟测试：无头构造主窗口，验证布局、调度链与拆分后的关键协作点。"""
 import os
 import sys
+import time
+import tkinter as tk
 
 import pytest
 
@@ -17,7 +19,17 @@ from ui.main_window import SMBClientBrowser
 def app():
     # 跳过主密码弹窗（模态会阻塞测试）
     SMBClientBrowser._check_master_password = lambda self: None
-    instance = SMBClientBrowser()
+    instance = None
+    # tkdnd.tcl 偶发被杀毒/索引扫描短暂锁定（TclError: no such file），
+    # 与代码无关，短暂重试即可恢复
+    for attempt in range(4):
+        try:
+            instance = SMBClientBrowser()
+            break
+        except tk.TclError:
+            if attempt == 3:
+                raise
+            time.sleep(1.0)
     yield instance
     instance.destroy()
 
