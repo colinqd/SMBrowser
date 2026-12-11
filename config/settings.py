@@ -1,7 +1,14 @@
 import json
 import os
 from typing import Dict, Optional
+
+from cryptography.fernet import InvalidToken
+
+from core.logger import get_logger
+
 from .security import SecurityManager, get_app_dir
+
+logger = get_logger("settings")
 
 
 class Settings:
@@ -32,9 +39,22 @@ class Settings:
                 with open(cls.CONFIG_FILE, "rb") as f:
                     encrypted_data = f.read()
                 if encrypted_data:
-                    security_manager.decrypt_bytes(encrypted_data)
+                    try:
+                        security_manager.decrypt_bytes(encrypted_data)
+                    except InvalidToken:
+                        # 旧配置用 100000 迭代加密：用旧参数解密验证，
+                        # 成功后立刻用新参数重新加密，完成迁移
+                        security_manager.set_master_password(
+                            master_password, SecurityManager.LEGACY_ITERATIONS)
+                        decrypted = security_manager.decrypt_bytes(encrypted_data)
+                        logger.info("检测到旧迭代数配置，开始迁移到 600000 迭代")
+                        security_manager.set_master_password(master_password)
+                        with open(cls.CONFIG_FILE, "wb") as f:
+                            f.write(security_manager.encrypt_bytes(decrypted))
+                        logger.info("配置已迁移到新迭代数")
             return True
-        except Exception:
+        except Exception as e:
+            logger.warning(f"主密码验证失败: {e}")
             cls.get_security_manager().lock()
             return False
 
@@ -59,7 +79,7 @@ class Settings:
             cls._security_manager = None
             return True
         except Exception as e:
-            print(f"清空设置失败: {str(e)}")
+            logger.warning(f"清空设置失败: {e}")
             return False
 
     @classmethod
@@ -72,7 +92,7 @@ class Settings:
             cls.get_security_manager().set_master_password(new_password)
             return cls.save_servers(old_servers)
         except Exception as e:
-            print(f"修改主密码失败: {str(e)}")
+            logger.warning(f"修改主密码失败: {e}")
             return False
 
     @classmethod
@@ -90,7 +110,7 @@ class Settings:
             decrypted_data = cls.get_security_manager().decrypt_bytes(encrypted_data)
             return json.loads(decrypted_data)
         except Exception as e:
-            print(f"加载配置失败: {str(e)}")
+            logger.warning(f"加载配置失败: {e}")
             return {}
 
     @classmethod
@@ -106,7 +126,7 @@ class Settings:
                 f.write(encrypted_data)
             return True
         except Exception as e:
-            print(f"保存配置失败: {str(e)}")
+            logger.warning(f"保存配置失败: {e}")
             return False
 
     @classmethod
@@ -143,5 +163,5 @@ class Settings:
                 os.rename(old_file, backup_file)
                 return True
         except Exception as e:
-            print(f"迁移配置失败: {str(e)}")
+            logger.warning(f"迁移配置失败: {e}")
         return False
