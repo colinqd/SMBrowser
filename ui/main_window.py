@@ -15,6 +15,7 @@ from core.connection import SMBConnectionManager
 from core.file_ops import FileOperations
 from core.rclone_wrapper import RcloneWrapper, RcloneConfigManager, get_rclone_path
 from core.rclone_ops import RcloneFileOperations
+from ui.transfer_coordinator import TransferCoordinator, clean_error_text
 from ui.dialogs.connect_dialog import ConnectDialog
 from ui.dialogs.master_password_dialog import MasterPasswordDialog
 from ui.dialogs.change_password_dialog import ChangePasswordDialog
@@ -49,8 +50,16 @@ class SMBClientBrowser(TkinterDnD.Tk if DND_SUPPORT else tk.Tk):
 
         self.conn_manager = SMBConnectionManager(ui_dispatch=self._ui_dispatch)
         self.file_ops = FileOperations(self.conn_manager, ui_dispatch=self._ui_dispatch)
+        # 传输/删除编排（纯逻辑，UI 回调注入）
+        self.coordinator = TransferCoordinator(
+            self.conn_manager, self.file_ops,
+            ui_dispatch=self._ui_dispatch,
+            log_message=self.log_message,
+            update_status=self.update_status)
 
         self._init_rclone()
+        self.coordinator.rclone_ops = self.rclone_ops
+        self.coordinator.use_rclone = self.rclone_available
 
         self.remote_path: str = "/"
         self.local_path: str = os.path.expanduser("~")
@@ -84,7 +93,6 @@ class SMBClientBrowser(TkinterDnD.Tk if DND_SUPPORT else tk.Tk):
     def _init_rclone(self):
         self.rclone_available = False
         self.rclone_ops: Optional[RcloneFileOperations] = None
-        self.use_rclone = False
 
         try:
             rclone_path = get_rclone_path()
@@ -1339,10 +1347,10 @@ class SMBClientBrowser(TkinterDnD.Tk if DND_SUPPORT else tk.Tk):
                         password=password,
                         port=int(port) if port.isdigit() else 445,
                     )
-                    self.use_rclone = True
+                    self.coordinator.use_rclone = True
                     self.log_message(f"rclone 远程配置已创建: {remote_name}")
                 except Exception as e:
-                    self.use_rclone = False
+                    self.coordinator.use_rclone = False
                     self.log_message(f"rclone 配置失败，使用 pysmb: {e}")
 
             # 直接选中实际连接的共享，不再有两段式覆盖
@@ -1362,7 +1370,7 @@ class SMBClientBrowser(TkinterDnD.Tk if DND_SUPPORT else tk.Tk):
 
     def disconnect(self):
         self.conn_manager.disconnect()
-        self.use_rclone = False
+        self.coordinator.use_rclone = False
 
         self.update_connection_status(False)
         self.update_status("已断开连接")
@@ -1431,63 +1439,10 @@ class SMBClientBrowser(TkinterDnD.Tk if DND_SUPPORT else tk.Tk):
         if not raw_files:
             return
 
-        from ui.dialogs.transfer_progress import get_transfer_manager, TransferItem
-        manager = get_transfer_manager()
-        manager.show_window(self)
-
-        expanded_files = []
-        task_items = []
-        for filename, local_path, is_dir in raw_files:
-            if is_dir:
-                dir_item = TransferItem(filename, local_path,
-                                        os.path.join(self.remote_path, filename).replace("\\", "/"),
-                                        True, True)
-                task_items.append(dir_item)
-                expanded_files.append((filename, local_path, True))
-
-                sub_items = self.file_ops.enumerate_local_dir(local_path)
-                for rel_path, full_path, sub_is_dir in sub_items:
-                    remote_rel = os.path.join(filename, rel_path).replace("\\", "/")
-                    sub_item = TransferItem(
-                        rel_path, full_path,
-                        os.path.join(self.remote_path, remote_rel).replace("\\", "/"),
-                        True, sub_is_dir
-                    )
-                    task_items.append(sub_item)
-                    expanded_files.append((remote_rel, full_path, sub_is_dir))
-            else:
-                item = TransferItem(filename, local_path,
-                                    os.path.join(self.remote_path, filename).replace("\\", "/"),
-                                    True, False)
-                task_items.append(item)
-                expanded_files.append((filename, local_path, False))
-
-        task = manager.create_task(task_items)
-        task_id = task.task_id
-
-        def on_progress(filename, current, total):
-            self.update_status(f"上传: {filename} ({current}/{total})")
-
-        def on_complete(success, total):
-            self.update_status("上传完成")
-            manager.complete_task(task_id)
-            self.load_remote_files()
-
-        def on_error(filename, error):
-            pass
-
-        if self.use_rclone and self.rclone_ops:
-            self.rclone_ops.upload_files_async(
-                expanded_files, self.remote_path,
-                on_progress, on_complete, on_error, self.log_message,
-                manager, task_id
-            )
-        else:
-            self.file_ops.upload_files_async(
-                expanded_files, self.remote_path,
-                on_progress, on_complete, on_error, self.log_message,
-                manager, task_id
-            )
+        from ui.dialogs.transfer_progress import get_transfer_manager
+        get_transfer_manager().show_window(self)
+        self.coordinator.upload(raw_files, self.remote_path,
+                                on_done=self.load_remote_files)
 
     def upload_files_by_path(self, file_paths):
         if not self.conn_manager.conn or not self.conn_manager.current_share:
@@ -1495,67 +1450,15 @@ class SMBClientBrowser(TkinterDnD.Tk if DND_SUPPORT else tk.Tk):
 
         raw_files = []
         for path in file_paths:
-            filename = os.path.basename(path)
-            is_dir = os.path.isdir(path)
-            raw_files.append((filename, path, is_dir))
+            raw_files.append((os.path.basename(path), path, os.path.isdir(path)))
 
-        from ui.dialogs.transfer_progress import get_transfer_manager, TransferItem
-        manager = get_transfer_manager()
-        manager.show_window(self)
+        if not raw_files:
+            return
 
-        expanded_files = []
-        task_items = []
-        for filename, local_path, is_dir in raw_files:
-            if is_dir:
-                dir_item = TransferItem(filename, local_path,
-                                        os.path.join(self.remote_path, filename).replace("\\", "/"),
-                                        True, True)
-                task_items.append(dir_item)
-                expanded_files.append((filename, local_path, True))
-
-                sub_items = self.file_ops.enumerate_local_dir(local_path)
-                for rel_path, full_path, sub_is_dir in sub_items:
-                    remote_rel = os.path.join(filename, rel_path).replace("\\", "/")
-                    sub_item = TransferItem(
-                        rel_path, full_path,
-                        os.path.join(self.remote_path, remote_rel).replace("\\", "/"),
-                        True, sub_is_dir
-                    )
-                    task_items.append(sub_item)
-                    expanded_files.append((remote_rel, full_path, sub_is_dir))
-            else:
-                item = TransferItem(filename, local_path,
-                                    os.path.join(self.remote_path, filename).replace("\\", "/"),
-                                    True, False)
-                task_items.append(item)
-                expanded_files.append((filename, local_path, False))
-
-        task = manager.create_task(task_items)
-        task_id = task.task_id
-
-        def on_progress(filename, current, total):
-            self.update_status(f"上传: {filename} ({current}/{total})")
-
-        def on_complete(success, total):
-            self.update_status("上传完成")
-            manager.complete_task(task_id)
-            self.load_remote_files()
-
-        def on_error(filename, error):
-            pass
-
-        if self.use_rclone and self.rclone_ops:
-            self.rclone_ops.upload_files_async(
-                expanded_files, self.remote_path,
-                on_progress, on_complete, on_error, self.log_message,
-                manager, task_id
-            )
-        else:
-            self.file_ops.upload_files_async(
-                expanded_files, self.remote_path,
-                on_progress, on_complete, on_error, self.log_message,
-                manager, task_id
-            )
+        from ui.dialogs.transfer_progress import get_transfer_manager
+        get_transfer_manager().show_window(self)
+        self.coordinator.upload(raw_files, self.remote_path,
+                                on_done=self.load_remote_files)
 
     def download_to_local(self):
         selected_items = self.remote_file_list.selection()
@@ -1581,57 +1484,10 @@ class SMBClientBrowser(TkinterDnD.Tk if DND_SUPPORT else tk.Tk):
         if not raw_files:
             return
 
-        from ui.dialogs.transfer_progress import get_transfer_manager, TransferItem
-        manager = get_transfer_manager()
-        manager.show_window(self)
-
-        expanded_files = []
-        task_items = []
-        for filename, remote_path, local_path, is_dir in raw_files:
-            if is_dir:
-                dir_item = TransferItem(filename, remote_path, local_path, False, True)
-                task_items.append(dir_item)
-                expanded_files.append((filename, remote_path, local_path, True))
-
-                sub_items = self.file_ops.enumerate_remote_dir(remote_path, remote_path)
-                for rel_path, sub_remote_path, sub_is_dir in sub_items:
-                    # rel_path 现在是相对于 remote_path 的路径（如 "a/c.txt"）
-                    sub_name = rel_path
-                    sub_local_path = os.path.join(local_path, sub_name)
-                    sub_item = TransferItem(sub_name, sub_remote_path, sub_local_path, False, sub_is_dir)
-                    task_items.append(sub_item)
-                    expanded_files.append((sub_name, sub_remote_path, sub_local_path, sub_is_dir))
-            else:
-                item = TransferItem(filename, remote_path, local_path, False, False)
-                task_items.append(item)
-                expanded_files.append((filename, remote_path, local_path, False))
-
-        task = manager.create_task(task_items)
-        task_id = task.task_id
-
-        def on_progress(filename, current, total):
-            self.update_status(f"下载: {filename} ({current}/{total})")
-
-        def on_complete(success, total):
-            self.update_status("下载完成")
-            manager.complete_task(task_id)
-            self.load_local_files(self.local_path)
-
-        def on_error(filename, error):
-            pass
-
-        if self.use_rclone and self.rclone_ops:
-            self.rclone_ops.download_files_async(
-                expanded_files, self.local_path,
-                on_progress, on_complete, on_error, self.log_message,
-                manager, task_id
-            )
-        else:
-            self.file_ops.download_files_async(
-                expanded_files, self.local_path,
-                on_progress, on_complete, on_error, self.log_message,
-                manager, task_id
-            )
+        from ui.dialogs.transfer_progress import get_transfer_manager
+        get_transfer_manager().show_window(self)
+        self.coordinator.download(raw_files, self.local_path,
+                                  on_done=lambda: self.load_local_files(self.local_path))
 
     def delete_local_items(self):
         selected_items = self.local_file_list.selection()
@@ -1701,33 +1557,16 @@ class SMBClientBrowser(TkinterDnD.Tk if DND_SUPPORT else tk.Tk):
         self.update_status(f"正在删除 {len(items_to_delete)} 个项目...")
         self.log_message(f"开始删除 {len(items_to_delete)} 个项目")
 
-        failures = []
-
         # 固定发起删除时的共享名，重连/切换共享不会影响在途删除
         pinned_share = self.conn_manager.current_share
-
-        def on_complete(success):
-            self._finish_remote_delete(success, list(failures))
-
-        def on_error(name, error):
-            clean = self._clean_error_text(error)
-            failures.append((name, clean))
-            self.log_message(f"删除失败[{name}]: {clean}")
-
-        self.file_ops.delete_remote_items_async(
-            items_to_delete,
-            on_complete, on_error, self.log_message,
-            share=pinned_share
-        )
+        self.coordinator.delete_remote(
+            items_to_delete, pinned_share,
+            on_complete=self._finish_remote_delete)
 
     @staticmethod
     def _clean_error_text(msg) -> str:
         """去掉 pysmb 错误附带的 SMB 报文 dump，只保留可读原因"""
-        if not msg:
-            return ""
-        text = str(msg).split("====================")[0]
-        text = text.replace("\r", " ").replace("\n", " ")
-        return " ".join(text.split())[:400]
+        return clean_error_text(msg)
 
     def _finish_remote_delete(self, success, failures):
         self.update_status("删除完成")
@@ -1772,22 +1611,11 @@ class SMBClientBrowser(TkinterDnD.Tk if DND_SUPPORT else tk.Tk):
         self.update_status(f"正在删除目录 {dir_name} ...")
         self.log_message(f"开始删除目录: {share_name}{node_path}")
 
-        failures = []
-
-        def on_complete(success):
-            self._finish_remote_tree_delete(success, list(failures), node_id, node_path, share_name)
-
-        def on_error(name, error):
-            clean = self._clean_error_text(error)
-            failures.append((name, clean))
-            self.log_message(f"删除失败[{name}]: {clean}")
-
         # 从树节点解析出的共享名固定传入，不依赖全局 current_share
-        self.file_ops.delete_remote_items_async(
-            [(dir_name, node_path, True)],
-            on_complete, on_error, self.log_message,
-            share=share_name
-        )
+        self.coordinator.delete_remote(
+            [(dir_name, node_path, True)], share_name,
+            on_complete=lambda success, failures: self._finish_remote_tree_delete(
+                success, failures, node_id, node_path, share_name))
 
     def _finish_remote_tree_delete(self, success, failures, node_id, node_path, share):
         self.update_status("删除完成")
