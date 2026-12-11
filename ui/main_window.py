@@ -1,14 +1,14 @@
 ﻿import tkinter as tk
-from tkinter import ttk, messagebox, filedialog, scrolledtext, Menu, simpledialog
+from tkinter import ttk, messagebox, scrolledtext, Menu, simpledialog
 import os
 import datetime
 import queue
 import threading
 import shutil
-from typing import Optional, Dict, List, Callable, Any
+from typing import Optional, Dict, Callable, Any
 
 from core.logger import get_logger
-from core.constants import NODE_SERVER_ROOT, NODE_SHARE_PREFIX, share_node_path, is_share_node, APP_VERSION
+from core.constants import NODE_SERVER_ROOT, NODE_SHARE_PREFIX, share_node_path, APP_VERSION
 from config.settings import Settings
 from config.security import SecurityManager
 from core.connection import SMBConnectionManager
@@ -18,7 +18,7 @@ from core.rclone_ops import RcloneFileOperations
 from ui.dialogs.connect_dialog import ConnectDialog
 from ui.dialogs.master_password_dialog import MasterPasswordDialog
 from ui.dialogs.change_password_dialog import ChangePasswordDialog
-from ui.utils.helpers import format_size, parse_size, parse_date, get_local_drives, sort_items
+from ui.utils.helpers import format_size, get_local_drives, sort_items
 from ui.utils.icons import create_icons, get_file_icon
 
 try:
@@ -623,7 +623,7 @@ class SMBClientBrowser(TkinterDnD.Tk if DND_SUPPORT else tk.Tk):
             self.local_count_var.set(f"本地: {file_count} 个项目")
         except Exception as e:
             self.log_message(f"加载本地文件失败: {path} - {str(e)}")
-            self.local_count_var.set(f"本地: 0 个项目")
+            self.local_count_var.set("本地: 0 个项目")
 
     def on_local_file_double_click(self, event):
         item = self.local_file_list.identify_row(event.y) if event else self.local_file_list.selection()

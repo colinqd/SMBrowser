@@ -1,0 +1,16 @@
+2026-12-11 14:35:23,437 [WARNING] smbwin.file_ops: 远程目录枚举失败(跳过): /base/broken - ACCESS_DENIED
+2026-12-11 14:35:25,671 [INFO] smbwin.settings: 检测到旧迭代数配置，开始迁移到 600000 迭代
+2026-12-11 14:35:25,805 [INFO] smbwin.settings: 配置已迁移到新迭代数
+2026-12-11 14:35:26,392 [WARNING] smbwin.settings: 主密码验证失败: 
+2026-12-11 14:35:27,559 [INFO] smbwin.ui: rclone 可用，已启用高性能传输引擎
+2026-12-11 14:35:27,778 [INFO] smbwin.ui: 加载完成: s/ 0 个项目
+2026-12-11 14:35:27,785 [INFO] smbwin.ui: 未连接或未选择共享
+2026-12-11 14:35:27,790 [INFO] smbwin.ui: 冒烟测试日志
+2026-12-11 14:35:50,580 [WARNING] smbwin.file_ops: 远程目录枚举失败(跳过): /base/broken - ACCESS_DENIED
+2026-12-11 14:35:52,825 [INFO] smbwin.settings: 检测到旧迭代数配置，开始迁移到 600000 迭代
+2026-12-11 14:35:52,947 [INFO] smbwin.settings: 配置已迁移到新迭代数
+2026-12-11 14:35:53,496 [WARNING] smbwin.settings: 主密码验证失败: 
+2026-12-11 14:35:54,844 [INFO] smbwin.ui: rclone 可用，已启用高性能传输引擎
+2026-12-11 14:35:55,121 [INFO] smbwin.ui: 加载完成: s/ 0 个项目
+2026-12-11 14:35:55,125 [INFO] smbwin.ui: 未连接或未选择共享
+2026-12-11 14:35:55,131 [INFO] smbwin.ui: 冒烟测试日志

@@ -1,0 +1,8 @@
+{
+  "name": "read_graph",
+  "description": "Read the entire knowledge graph",
+  "arguments": {
+    "type": "object",
+    "properties": {}
+  }
+}

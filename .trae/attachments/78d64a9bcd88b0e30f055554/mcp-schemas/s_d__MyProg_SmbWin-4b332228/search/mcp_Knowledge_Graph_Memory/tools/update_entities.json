@@ -1,0 +1,38 @@
+{
+  "name": "update_entities",
+  "description": "Update multiple existing entities in the knowledge graph",
+  "arguments": {
+    "type": "object",
+    "properties": {
+      "entities": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": {
+            "name": {
+              "type": "string",
+              "description": "The name of the entity to update"
+            },
+            "entityType": {
+              "type": "string",
+              "description": "The updated type of the entity"
+            },
+            "observations": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "description": "The updated array of observation contents"
+            }
+          },
+          "required": [
+            "name"
+          ]
+        }
+      }
+    },
+    "required": [
+      "entities"
+    ]
+  }
+}
