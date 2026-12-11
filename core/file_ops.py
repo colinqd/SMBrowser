@@ -5,6 +5,8 @@ import time
 from typing import Callable, List, Tuple
 from smb.base import NotConnectedError
 
+from core.logger import get_logger
+
 
 def format_speed(bytes_per_sec):
     if bytes_per_sec < 1024:
@@ -101,10 +103,30 @@ class ProgressWriteFileWrapper:
 
 
 class FileOperations:
-    def __init__(self, conn_manager):
+    def __init__(self, conn_manager, ui_dispatch=None):
         self.conn_manager = conn_manager
+        self.ui_dispatch = ui_dispatch if ui_dispatch else (lambda fn, *a, **k: fn(*a, **k))
         self._retry_count = 3
         self._retry_delay = 1
+
+    def _fire(self, cb, *args):
+        """后台线程回调统一投递到主线程执行，避免跨线程操作 Tk 导致卡死"""
+        if cb:
+            self.ui_dispatch(cb, *args)
+
+    def _retry_call(self, attempt_fn) -> bool:
+        """统一重试：异常时重试，耗尽后抛出最后一个异常；
+        attempt_fn 无异常返回 False 表示无需重试的条件性失败。"""
+        for attempt in range(self._retry_count):
+            try:
+                return bool(attempt_fn())
+            except Exception as e:
+                if attempt < self._retry_count - 1:
+                    get_logger("file_ops").debug(f"操作重试 {attempt + 1}/{self._retry_count}: {e}")
+                    time.sleep(self._retry_delay)
+                else:
+                    raise
+        return False
 
     def _normalize_remote_path(self, path: str) -> str:
         path = path.replace("\\", "/")
@@ -112,49 +134,78 @@ class FileOperations:
             path = "/" + path
         return path
 
-    def enumerate_local_dir(self, local_dir: str, base_dir: str = None) -> List[Tuple[str, str, bool]]:
+    def enumerate_local_dir(self, local_dir: str, base_dir: str = None,
+                            max_items: int = 5000) -> List[Tuple[str, str, bool]]:
         if base_dir is None:
             base_dir = local_dir
-        result = []
-        try:
-            for entry in os.listdir(local_dir):
-                full_path = os.path.join(local_dir, entry)
+        result: List[Tuple[str, str, bool]] = []
+        stack = [local_dir]
+        while stack:
+            if len(result) >= max_items:
+                get_logger("file_ops").warning(
+                    f"本地目录枚举达到上限 {max_items}，已截断: {local_dir}")
+                break
+            current = stack.pop()
+            try:
+                entries = os.listdir(current)
+            except Exception as e:
+                get_logger("file_ops").warning(f"本地目录枚举失败(跳过): {current} - {e}")
+                continue
+            dir_paths = []
+            for entry in entries:
+                full_path = os.path.join(current, entry)
                 rel_path = os.path.relpath(full_path, base_dir).replace("\\", "/")
                 if os.path.isdir(full_path):
                     result.append((rel_path, full_path, True))
-                    result.extend(self.enumerate_local_dir(full_path, base_dir))
+                    dir_paths.append(full_path)
                 else:
                     result.append((rel_path, full_path, False))
-        except Exception:
-            pass
+            stack.extend(reversed(dir_paths))
         return result
 
-    def enumerate_remote_dir(self, remote_dir: str, base_dir: str = None) -> List[Tuple[str, str, bool]]:
+    def enumerate_remote_dir(self, remote_dir: str, base_dir: str = None,
+                             max_items: int = 5000) -> List[Tuple[str, str, bool]]:
+        """迭代式枚举远程目录树：避免超深目录递归栈溢出，
+        超过 max_items 截断并记录日志；单个目录失败跳过而非整体失败。"""
         if base_dir is None:
             base_dir = remote_dir
-        result = []
-        try:
-            remote_dir_norm = self._normalize_remote_path(remote_dir)
-            items = self.conn_manager.list_path(self.conn_manager.current_share, remote_dir_norm)
+        result: List[Tuple[str, str, bool]] = []
+        base_str = self._normalize_remote_path(base_dir).rstrip("/")
+        stack = [self._normalize_remote_path(remote_dir)]
+        while stack:
+            if len(result) >= max_items:
+                get_logger("file_ops").warning(
+                    f"远程目录枚举达到上限 {max_items}，已截断: {remote_dir}")
+                break
+            current = stack.pop()
+            try:
+                items = self.conn_manager.list_path(self.conn_manager.current_share, current)
+            except NotConnectedError:
+                # 连接级故障必须上抛，吞掉会导致上层误以为"目录为空"而静默丢数据
+                raise
+            except Exception as e:
+                get_logger("file_ops").warning(f"远程目录枚举失败(跳过): {current} - {e}")
+                continue
+
+            dir_paths = []
             for item in items:
                 if item.filename in [".", ".."]:
                     continue
                 # 计算相对于 base_dir 的路径，而不是包含 base_dir 的完整路径
                 # 例如：base_dir="/a/v", remote_dir="/a/v" -> rel_path="c.txt"
                 # 例如：base_dir="/a/v", remote_dir="/a/v/sub" -> rel_path="sub/c.txt"
-                if remote_dir == base_dir or remote_dir == base_dir.rstrip("/"):
+                if current.rstrip("/") == base_str:
                     rel_path = item.filename
                 else:
-                    rel_dir = remote_dir[len(base_dir.rstrip("/")):].lstrip("/")
+                    rel_dir = current[len(base_str):].lstrip("/")
                     rel_path = (rel_dir + "/" + item.filename) if rel_dir else item.filename
-                remote_path = self._normalize_remote_path(remote_dir + "/" + item.filename)
+                remote_path = self._normalize_remote_path(current + "/" + item.filename)
                 if item.isDirectory:
                     result.append((rel_path, remote_path, True))
-                    result.extend(self.enumerate_remote_dir(remote_path, base_dir))
+                    dir_paths.append(remote_path)
                 else:
                     result.append((rel_path, remote_path, False))
-        except Exception:
-            pass
+            stack.extend(reversed(dir_paths))
         return result
 
     def upload_files_async(
@@ -177,7 +228,7 @@ class FileOperations:
 
             for i, (filename, local_path, is_dir) in enumerate(local_files):
                 item = items[i] if task and i < len(items) else None
-                on_progress(filename, i + 1, total_files)
+                self._fire(on_progress, filename, i + 1, total_files)
 
                 try:
                     if is_dir:
@@ -222,11 +273,11 @@ class FileOperations:
                                 manager.update_task_status(task_id, item, "failed", "上传失败")
 
                 except Exception as e:
-                    on_error(filename, str(e))
+                    self._fire(on_error, filename, str(e))
                     if item and manager:
                         manager.update_task_status(task_id, item, "failed", str(e))
 
-            on_complete(success_count, total_files)
+            self._fire(on_complete, success_count, total_files)
 
         threading.Thread(target=upload_thread, daemon=True).start()
 
@@ -235,37 +286,26 @@ class FileOperations:
         local_file_size = os.path.getsize(local_path)
         filename = os.path.basename(local_path)
 
-        for attempt in range(self._retry_count):
-            try:
-                remote_file_info = self.conn_manager.get_file_info(
-                    self.conn_manager.current_share, remote_path
+        def attempt() -> bool:
+            remote_file_info = self.conn_manager.get_file_info(
+                self.conn_manager.current_share, remote_path
+            )
+
+            if remote_file_info and not remote_file_info['is_directory']:
+                if remote_file_info['size'] >= local_file_size:
+                    if item and manager:
+                        manager.update_task_status(task_id, item, "completed")
+                    return True
+
+            with open(local_path, "rb") as f:
+                progress_file = ProgressFileWrapper(f, local_file_size, filename,
+                                                    manager, task_id, item)
+                self.conn_manager.store_file(
+                    self.conn_manager.current_share, remote_path, progress_file
                 )
+            return True
 
-                if remote_file_info and not remote_file_info['is_directory']:
-                    if remote_file_info['size'] >= local_file_size:
-                        if item and manager:
-                            manager.update_task_status(task_id, item, "completed")
-                        return True
-
-                with open(local_path, "rb") as f:
-                    progress_file = ProgressFileWrapper(f, local_file_size, filename,
-                                                        manager, task_id, item)
-                    self.conn_manager.store_file(
-                        self.conn_manager.current_share, remote_path, progress_file
-                    )
-                return True
-
-            except Exception as e:
-                error_msg = str(e)
-                if "unpack requires a buffer" in error_msg:
-                    time.sleep(self._retry_delay)
-                    continue
-                if attempt < self._retry_count - 1:
-                    time.sleep(self._retry_delay)
-                else:
-                    raise
-
-        return False
+        return self._retry_call(attempt)
 
     def download_files_async(
         self,
@@ -287,7 +327,7 @@ class FileOperations:
 
             for i, (filename, remote_path, local_path, is_dir) in enumerate(remote_files):
                 item = items[i] if task and i < len(items) else None
-                on_progress(filename, i + 1, total_files)
+                self._fire(on_progress, filename, i + 1, total_files)
 
                 try:
                     if is_dir:
@@ -316,11 +356,11 @@ class FileOperations:
                                 manager.update_task_status(task_id, item, "failed", "下载失败")
 
                 except Exception as e:
-                    on_error(filename, str(e))
+                    self._fire(on_error, filename, str(e))
                     if item and manager:
                         manager.update_task_status(task_id, item, "failed", str(e))
 
-            on_complete(success_count, total_files)
+            self._fire(on_complete, success_count, total_files)
 
         threading.Thread(target=download_thread, daemon=True).start()
 
@@ -329,101 +369,130 @@ class FileOperations:
         remote_path_normalized = self._normalize_remote_path(remote_path)
         filename = os.path.basename(local_path)
 
-        for attempt in range(self._retry_count):
-            try:
-                remote_file_info = self.conn_manager.get_file_info(
-                    self.conn_manager.current_share, remote_path_normalized
+        def attempt() -> bool:
+            remote_file_info = self.conn_manager.get_file_info(
+                self.conn_manager.current_share, remote_path_normalized
+            )
+
+            if not remote_file_info:
+                return False
+
+            file_size = remote_file_info['size']
+
+            if os.path.exists(local_path):
+                local_size = os.path.getsize(local_path)
+                if local_size >= file_size:
+                    if item and manager:
+                        manager.update_item_size(task_id, item, file_size)
+                        manager.update_task_status(task_id, item, "completed")
+                    return True
+                if local_size > 0 and local_size < file_size:
+                    with open(local_path, "ab") as f:
+                        progress_file = ProgressWriteFileWrapper(
+                            f, file_size, filename, local_size,
+                            manager, task_id, item
+                        )
+                        self.conn_manager.retrieve_file(
+                            self.conn_manager.current_share, remote_path_normalized, progress_file
+                        )
+                    return True
+
+            with open(local_path, "wb") as f:
+                progress_file = ProgressWriteFileWrapper(
+                    f, file_size, filename,
+                    manager=manager, task_id=task_id, item=item
                 )
+                self.conn_manager.retrieve_file(
+                    self.conn_manager.current_share, remote_path_normalized, progress_file
+                )
+            return True
 
-                if not remote_file_info:
-                    return False
-
-                file_size = remote_file_info['size']
-
-                if os.path.exists(local_path):
-                    local_size = os.path.getsize(local_path)
-                    if local_size >= file_size:
-                        if item and manager:
-                            manager.update_item_size(task_id, item, file_size)
-                            manager.update_task_status(task_id, item, "completed")
-                        return True
-                    if local_size > 0 and local_size < file_size:
-                        with open(local_path, "ab") as f:
-                            progress_file = ProgressWriteFileWrapper(
-                                f, file_size, filename, local_size,
-                                manager, task_id, item
-                            )
-                            self.conn_manager.retrieve_file(
-                                self.conn_manager.current_share, remote_path_normalized, progress_file
-                            )
-                        return True
-
-                with open(local_path, "wb") as f:
-                    progress_file = ProgressWriteFileWrapper(
-                        f, file_size, filename,
-                        manager=manager, task_id=task_id, item=item
-                    )
-                    self.conn_manager.retrieve_file(
-                        self.conn_manager.current_share, remote_path_normalized, progress_file
-                    )
-                return True
-
-            except Exception as e:
-                error_msg = str(e)
-                if "unpack requires a buffer" in error_msg:
-                    time.sleep(self._retry_delay)
-                    continue
-                if attempt < self._retry_count - 1:
-                    time.sleep(self._retry_delay)
-                else:
-                    raise
-
-        return False
+        return self._retry_call(attempt)
 
     def delete_remote_items_async(
         self,
         items: List[Tuple[str, str, bool]],
         on_complete: Callable[[int], None],
         on_error: Callable[[str, str], None],
-        on_log: Callable[[str], None]
+        on_log: Callable[[str], None],
+        share: str = None
     ):
         def delete_thread():
             success_count = 0
 
+            # 删除前先做状态守卫：连接断开或共享未选中时直接明确报错，
+            # 绝不带着空共享名去删然后报告"0 个成功"
+            try:
+                self.conn_manager.ensure_ready()
+            except Exception as e:
+                self._fire(on_error, "", f"无法执行删除: {e}")
+                self._fire(on_complete, 0)
+                return
+
+            # 固定删除发起时的共享名：重连/切换共享会改动全局 current_share，
+            # 在途删除如果跟随全局值就会删错共享或找不到文件
+            target_share = share or self.conn_manager.current_share
+
             for item_name, full_path, is_dir in items:
                 try:
+                    normalized_path = self._normalize_remote_path(full_path)
                     if is_dir:
-                        self._delete_remote_directory_recursive(full_path, on_log)
+                        self._delete_remote_directory_recursive(full_path, on_log, target_share)
                     else:
-                        normalized_path = self._normalize_remote_path(full_path)
-                        self.conn_manager.delete_files(self.conn_manager.current_share, normalized_path)
+                        self.conn_manager.delete_files(target_share, normalized_path)
                     success_count += 1
-                    on_log(f"已删除: {full_path}")
+                    self._fire(on_log, f"已删除: {target_share}{normalized_path}")
                 except Exception as e:
-                    on_error(item_name, str(e))
+                    self._fire(on_error, item_name, str(e))
 
-            on_complete(success_count)
+            self._fire(on_complete, success_count)
 
         threading.Thread(target=delete_thread, daemon=True).start()
 
-    def _delete_remote_directory_recursive(self, path: str, on_log: Callable[[str], None]):
+    def _delete_remote_directory_recursive(self, path: str, on_log: Callable[[str], None],
+                                           share: str = None):
+        target_share = share or self.conn_manager.current_share
         try:
             normalized_path = self._normalize_remote_path(path)
-            contents = self.conn_manager.list_path(self.conn_manager.current_share, normalized_path)
+            contents = self.conn_manager.list_path(target_share, normalized_path)
+            # 单个文件失败（被占用/只读等）不中止整个删除：
+            # 继续删其余内容，最后汇总报告失败清单
+            failed = []
             for file in contents:
                 if file.filename in ['.', '..']:
                     continue
 
                 item_path = self._normalize_remote_path(path + "/" + file.filename)
                 if file.isDirectory:
-                    self._delete_remote_directory_recursive(item_path, on_log)
+                    self._delete_remote_directory_recursive(item_path, on_log, target_share)
                 else:
-                    self.conn_manager.delete_files(self.conn_manager.current_share, item_path)
+                    try:
+                        self.conn_manager.delete_files(target_share, item_path)
+                        self._fire(on_log, f"已删除文件: {target_share}{item_path}")
+                    except Exception as e:
+                        failed.append((item_path, str(e)))
+                        self._fire(on_log, f"删除失败: {target_share}{item_path} - {self._brief_error(e)}")
 
-            self.conn_manager.delete_directory(self.conn_manager.current_share, normalized_path)
+            if failed:
+                sample = "; ".join(p for p, _ in failed[:5])
+                more = f" 等共 {len(failed)} 个文件" if len(failed) > 5 else ""
+                raise RuntimeError(
+                    f"{len(failed)} 个文件无法删除（可能被占用或只读）{more}: {sample}"
+                    f" - {self._brief_error(failed[0][1])}"
+                )
+
+            self.conn_manager.delete_directory(target_share, normalized_path)
+            self._fire(on_log, f"已删除目录: {target_share}{normalized_path}")
         except Exception as e:
-            on_log(f"删除目录失败: {path} - {str(e)}")
+            self._fire(on_log, f"删除目录失败: {path} - {self._brief_error(e)}")
             raise
+
+    @staticmethod
+    def _brief_error(e) -> str:
+        """去掉 pysmb 错误里附带的 SMB 报文 dump，只保留可读的一句原因"""
+        text = str(e).split("====================")[0]
+        text = text.replace("\r", " ").replace("\n", " ")
+        return " ".join(text.split())[:300]
 
     def delete_local_items_async(
         self,
@@ -443,10 +512,10 @@ class FileOperations:
                         else:
                             os.remove(full_path)
                         success_count += 1
-                        on_log(f"已删除: {full_path}")
+                        self._fire(on_log, f"已删除: {full_path}")
                 except Exception as e:
-                    on_error(item_name, str(e))
+                    self._fire(on_error, item_name, str(e))
 
-            on_complete(success_count)
+            self._fire(on_complete, success_count)
 
         threading.Thread(target=delete_thread, daemon=True).start()

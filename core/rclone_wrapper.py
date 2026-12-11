@@ -7,6 +7,8 @@ import json
 import configparser
 from typing import Optional, Callable, List, Dict
 
+from core.logger import get_logger
+
 
 class RcloneProgress:
     __slots__ = [
@@ -146,11 +148,8 @@ class RcloneWrapper:
         ]
 
     def _get_config_path(self) -> str:
-        if getattr(sys, 'frozen', False):
-            base = os.path.dirname(sys.executable)
-        else:
-            base = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-        config_dir = os.path.join(base, "config")
+        from config.security import get_app_dir
+        config_dir = os.path.join(get_app_dir(), "config")
         os.makedirs(config_dir, exist_ok=True)
         return os.path.join(config_dir, "rclone.conf")
 
@@ -262,8 +261,10 @@ class RcloneConfigManager:
             if not os.path.exists(rclone_path):
                 rclone_path = "rclone"
 
+            # 密码经 stdin 传入而非命令行参数，避免本机进程列表看到明文密码
             result = subprocess.run(
-                [rclone_path, "obscure", password],
+                [rclone_path, "obscure", "-"],
+                input=password,
                 capture_output=True,
                 text=True,
                 creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
@@ -271,8 +272,9 @@ class RcloneConfigManager:
             )
             if result.returncode == 0:
                 return result.stdout.strip()
-        except Exception:
-            pass
+            get_logger("rclone").warning("rclone obscure 失败")
+        except Exception as e:
+            get_logger("rclone").warning(f"rclone obscure 异常: {e}")
         return ""
 
     def remove_remote(self, name: str):

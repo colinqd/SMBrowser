@@ -10,11 +10,17 @@ from .rclone_wrapper import (
 
 
 class RcloneFileOperations:
-    def __init__(self, rclone: RcloneWrapper, config_mgr: RcloneConfigManager):
+    def __init__(self, rclone: RcloneWrapper, config_mgr: RcloneConfigManager, ui_dispatch=None):
         self.rclone = rclone
         self.config_mgr = config_mgr
+        self.ui_dispatch = ui_dispatch if ui_dispatch else (lambda fn, *a, **k: fn(*a, **k))
         self._remote_name: str = ""
         self._cancelled = False
+
+    def _fire(self, cb, *args):
+        """后台线程回调统一投递到主线程执行，避免跨线程操作 Tk 导致卡死"""
+        if cb:
+            self.ui_dispatch(cb, *args)
 
     def setup_remote(self, name: str, host: str, username: str, password: str,
                      port: int = 445, domain: str = "") -> bool:
@@ -60,7 +66,7 @@ class RcloneFileOperations:
                     break
 
                 item = items[i] if manager and i < len(items) else None
-                on_progress(filename, i + 1, total_files)
+                self._fire(on_progress, filename, i + 1, total_files)
 
                 try:
                     if is_dir:
@@ -91,11 +97,11 @@ class RcloneFileOperations:
                             if item and manager:
                                 manager.update_task_status(task_id, item, "failed", "rclone 传输失败")
                 except Exception as e:
-                    on_error(filename, str(e))
+                    self._fire(on_error, filename, str(e))
                     if item and manager:
                         manager.update_task_status(task_id, item, "failed", str(e))
 
-            on_complete(success_count, total_files)
+            self._fire(on_complete, success_count, total_files)
 
         threading.Thread(target=upload_thread, daemon=True).start()
 
@@ -128,7 +134,7 @@ class RcloneFileOperations:
                     break
 
                 item = items[i] if manager and i < len(items) else None
-                on_progress(filename, i + 1, total_files)
+                self._fire(on_progress, filename, i + 1, total_files)
 
                 try:
                     remote_norm = remote_path.replace("\\", "/")
@@ -159,11 +165,11 @@ class RcloneFileOperations:
                             if item and manager:
                                 manager.update_task_status(task_id, item, "failed", "rclone 传输失败")
                 except Exception as e:
-                    on_error(filename, str(e))
+                    self._fire(on_error, filename, str(e))
                     if item and manager:
                         manager.update_task_status(task_id, item, "failed", str(e))
 
-            on_complete(success_count, total_files)
+            self._fire(on_complete, success_count, total_files)
 
         threading.Thread(target=download_thread, daemon=True).start()
 
