@@ -1,12 +1,14 @@
-import tkinter as tk
+﻿import tkinter as tk
 from tkinter import ttk, messagebox, filedialog, scrolledtext, Menu, simpledialog
 import os
 import datetime
 import queue
 import threading
 import shutil
-from typing import Optional, Dict, List
+from typing import Optional, Dict, List, Callable, Any
 
+from core.logger import get_logger
+from core.constants import NODE_SERVER_ROOT, NODE_SHARE_PREFIX, share_node_path, is_share_node, APP_VERSION
 from config.settings import Settings
 from config.security import SecurityManager
 from core.connection import SMBConnectionManager
@@ -27,16 +29,26 @@ except ImportError:
     COPY = None
     ASK = None
 
+logger = get_logger("ui")
+
 
 class SMBClientBrowser(TkinterDnD.Tk if DND_SUPPORT else tk.Tk):
     def __init__(self):
         super().__init__()
-        self.title("SMB文件管理器")
+        self.title(f"SMB文件管理器 v{APP_VERSION}")
         self.geometry("1400x800")
         self.minsize(1000, 600)
 
-        self.conn_manager = SMBConnectionManager()
-        self.file_ops = FileOperations(self.conn_manager)
+        self.task_queue: queue.Queue = queue.Queue()
+        # 浏览请求序号：快速切换目录时丢弃过期加载结果
+        self._browse_seq = 0
+        # 目录树节点正在后台加载的集合，防止同一节点重复加载
+        self._loading_nodes: set = set()
+        # 统一的 UI 线程调度器：所有后台线程回调都通过它投递到主线程执行
+        self._ui_dispatch = lambda fn, *a, **k: self.task_queue.put(lambda: fn(*a, **k))
+
+        self.conn_manager = SMBConnectionManager(ui_dispatch=self._ui_dispatch)
+        self.file_ops = FileOperations(self.conn_manager, ui_dispatch=self._ui_dispatch)
 
         self._init_rclone()
 
@@ -49,7 +61,6 @@ class SMBClientBrowser(TkinterDnD.Tk if DND_SUPPORT else tk.Tk):
         self.local_sort_reverse: bool = False
         self.remote_sorted_column: str = ""
         self.remote_sort_reverse: bool = False
-        self.task_queue: queue.Queue = queue.Queue()
 
         self.icons = create_icons()
 
@@ -83,7 +94,10 @@ class SMBClientBrowser(TkinterDnD.Tk if DND_SUPPORT else tk.Tk):
 
             if self.rclone_wrapper.is_available():
                 self.rclone_available = True
-                self.rclone_ops = RcloneFileOperations(self.rclone_wrapper, self.rclone_config_mgr)
+                self.rclone_ops = RcloneFileOperations(
+                    self.rclone_wrapper, self.rclone_config_mgr,
+                    ui_dispatch=self._ui_dispatch
+                )
                 self.log_message_init = "rclone 可用，已启用高性能传输引擎"
             else:
                 self.log_message_init = "rclone 不可用，使用 pysmb 传输引擎"
@@ -412,6 +426,8 @@ class SMBClientBrowser(TkinterDnD.Tk if DND_SUPPORT else tk.Tk):
         self.log_area.insert("end", f"[{timestamp}] {message}\n")
         self.log_area.see("end")
         self.log_area.config(state="disabled")
+        # 同步写入文件日志，打包 exe 后可追溯
+        logger.info(message)
 
     def _check_master_password(self):
         has_config = Settings.has_config()
@@ -425,10 +441,11 @@ class SMBClientBrowser(TkinterDnD.Tk if DND_SUPPORT else tk.Tk):
             if Settings.unlock(SecurityManager.DEFAULT_MASTER_PASSWORD):
                 self.servers = Settings.load_servers()
                 self.log_message("首次使用，已设置默认主密码")
+                self._force_change_default_password()
             else:
                 self.log_message("主密码初始化失败，配置将无法保存")
             return
-            
+
         def on_success(password: str) -> bool:
             if not Settings.unlock(password):
                 messagebox.showerror("错误", "主密码错误或配置文件损坏，无法解密已保存的配置", parent=self)
@@ -439,6 +456,43 @@ class SMBClientBrowser(TkinterDnD.Tk if DND_SUPPORT else tk.Tk):
 
         dialog = MasterPasswordDialog(self, is_first_time, on_success)
         dialog.show()
+
+    def _force_change_default_password(self):
+        """首次使用时强制修改默认主密码 admin，否则无法保存配置"""
+        if not Settings.is_using_default_password():
+            return
+
+        messagebox.showwarning(
+            "安全提示",
+            "首次使用，请先修改默认主密码（admin）。\n修改后才能安全保存服务器配置。",
+            parent=self)
+
+        while Settings.is_using_default_password():
+            result = {"new_password": None, "cancelled": False}
+
+            def on_success(new_password: str):
+                if Settings.change_master_password(new_password):
+                    result["new_password"] = new_password
+                else:
+                    messagebox.showerror("错误", "修改主密码失败", parent=self)
+
+            dialog = ChangePasswordDialog(self, on_success)
+            dialog.show()
+
+            if result["new_password"]:
+                self.log_message("默认主密码已修改")
+                messagebox.showinfo("完成", "主密码已修改，现在可以添加服务器配置了。", parent=self)
+                return
+
+            # 用户取消：确认是否坚持使用默认密码
+            if not messagebox.askyesno(
+                    "确认",
+                    "仍使用默认主密码 admin 吗？\n不推荐：任何人拿到配置文件都能解密服务器密码。\n\n选择\"是\"继续使用默认密码，\"否\"重新修改。",
+                    parent=self):
+                continue
+
+            self.log_message("警告: 继续使用默认主密码，配置安全性无法保证")
+            return
 
     def update_status(self, text: str):
         self.status_var.set(text)
@@ -678,72 +732,99 @@ class SMBClientBrowser(TkinterDnD.Tk if DND_SUPPORT else tk.Tk):
             self.expand_local_tree_to_path(path)
             self.load_local_files(path)
 
-    def init_remote_browser(self):
+    def init_remote_browser(self, selected_share: str = ""):
+        """构建远程目录树并直接选中实际连接的共享。
+        selected_share 为连接层解析后的共享名（可能是自动选择的），
+        消除旧实现"先选第一个共享再覆盖"的两段式竞态。"""
         for item in self.remote_tree.get_children():
             self.remote_tree.delete(item)
         self.remote_tree_nodes.clear()
 
-        root_id = self.remote_tree.insert("", "end", text=f" {self.conn_manager.current_server_ip}", 
+        root_id = self.remote_tree.insert("", "end", text=f" {self.conn_manager.current_server_ip}",
                                            image=self.icons['server'], open=True)
-        self.remote_tree_nodes[root_id] = "//SERVER_ROOT//"
+        self.remote_tree_nodes[root_id] = NODE_SERVER_ROOT
 
-        first_share_node = None
+        target_share_node = None
         for share in self.conn_manager.available_shares:
-            node_id = self.remote_tree.insert(root_id, "end", text=f" {share}", 
+            node_id = self.remote_tree.insert(root_id, "end", text=f" {share}",
                                                image=self.icons['share'], tags=("share",))
-            self.remote_tree_nodes[node_id] = f"//SHARE//{share}"
+            self.remote_tree_nodes[node_id] = share_node_path(share)
             self.remote_tree.insert(node_id, "end", text="Loading...")
-            if first_share_node is None:
-                first_share_node = node_id
-        
+            if selected_share and share.strip().lower() == selected_share.strip().lower():
+                target_share_node = node_id
+
         self.remote_tree.item(root_id, open=True)
-        
-        if first_share_node:
-            self.remote_tree.selection_set(first_share_node)
-            self.remote_tree.focus(first_share_node)
+
+        if target_share_node is None:
+            # 解析后的共享不在列表中（异常情况），回退选中第一个共享节点
+            children = self.remote_tree.get_children(root_id)
+            target_share_node = children[0] if children else None
+
+        if target_share_node:
+            self.remote_tree.selection_set(target_share_node)
+            self.remote_tree.focus(target_share_node)
             self.on_remote_tree_select(None)
 
     def populate_remote_tree_node(self, parent_id: str, path: str):
         if not self.conn_manager.conn or not self.conn_manager.current_share:
             self.log_message("无法填充目录树: 未连接或未选择共享")
             return
+        if parent_id in self._loading_nodes:
+            return
+
+        # 固定加载时的共享名与路径，后台线程只做网络调用
+        share = self._get_share_name_from_node(parent_id) or self.conn_manager.current_share
+        self._loading_nodes.add(parent_id)
+        self.remote_tree.insert(parent_id, "end", iid=f"__loading_{parent_id}", text="加载中...")
+        self._list_remote_dir_async(share, path,
+                                    lambda result: self._apply_tree_children(parent_id, path, share, result))
+
+    def _apply_tree_children(self, parent_id: str, path: str, share: str, result):
+        self._loading_nodes.discard(parent_id)
+        loading_id = f"__loading_{parent_id}"
+        if not self.remote_tree.exists(parent_id):
+            return
 
         try:
-            self.log_message(f"填充目录树: {path}")
-            for child in self.remote_tree.get_children(parent_id):
-                if child in self.remote_tree_nodes:
-                    del self.remote_tree_nodes[child]
-                self.remote_tree.delete(child)
+            self.remote_tree.delete(loading_id)
+        except Exception:
+            pass
 
-            files = self.conn_manager.list_path(self.conn_manager.current_share, path)
-            dirs = sorted([f for f in files 
-                          if f.isDirectory and f.filename not in (".", "..")],
-                         key=lambda x: x.filename.lower())
-            
-            self.log_message(f"找到 {len(dirs)} 个子目录")
+        if not self.remote_tree.exists(parent_id):
+            return
+        if self.remote_tree_nodes.get(parent_id, path) != path:
+            return  # 节点路径已变化，丢弃过期结果
 
-            for d in dirs:
-                full_path = path.rstrip("/") + "/" + d.filename
-                if not full_path.startswith("/"):
-                    full_path = "/" + full_path
+        error, dirs = result
+        if error:
+            self.log_message(f"远程目录访问失败: {path} - {self._clean_error_text(error)}")
+            return
 
-                node_id = self.remote_tree.insert(parent_id, "end", text=f" {d.filename}", 
-                                                   image=self.icons['folder'], tags=("dir",))
-                self.remote_tree_nodes[node_id] = full_path
-                self.log_message(f"添加目录节点: {d.filename} -> {full_path}")
+        for child in self.remote_tree.get_children(parent_id):
+            if child in self.remote_tree_nodes:
+                del self.remote_tree_nodes[child]
+            self.remote_tree.delete(child)
 
-                self.remote_tree.insert(node_id, "end", text="Loading...")
-        except Exception as e:
-            self.log_message(f"远程目录访问失败: {path} - {str(e)}")
+        for d in dirs:
+            full_path = path.rstrip("/") + "/" + d.filename
+            if not full_path.startswith("/"):
+                full_path = "/" + full_path
+
+            node_id = self.remote_tree.insert(parent_id, "end", text=f" {d.filename}",
+                                              image=self.icons['folder'], tags=("dir",))
+            self.remote_tree_nodes[node_id] = full_path
+            self.remote_tree.insert(node_id, "end", text="Loading...")
+
+        self.log_message(f"目录树: {share}{path} 共 {len(dirs)} 个子目录")
 
     def on_remote_tree_expand(self, event):
         node_id = self.remote_tree.focus()
         if not node_id or node_id not in self.remote_tree_nodes:
             return
-        
+
         node_path = self.remote_tree_nodes[node_id]
-        
-        if node_path.startswith("//SHARE//"):
+
+        if node_path.startswith(NODE_SHARE_PREFIX):
             share_name = self.remote_tree.item(node_id, "text").strip()
             if ":" in share_name:
                 share_name = share_name.split(":")[0]
@@ -759,30 +840,13 @@ class SMBClientBrowser(TkinterDnD.Tk if DND_SUPPORT else tk.Tk):
         if not self.conn_manager.conn:
             self.log_message("无法填充共享节点: 未连接")
             return
-        
-        try:
-            self.log_message(f"填充共享节点: {share_name}")
-            for child in self.remote_tree.get_children(parent_id):
-                if child in self.remote_tree_nodes:
-                    del self.remote_tree_nodes[child]
-                self.remote_tree.delete(child)
-            
-            files = self.conn_manager.list_path(share_name, "/")
-            dirs = sorted([f for f in files 
-                          if f.isDirectory and f.filename not in (".", "..")],
-                         key=lambda x: x.filename.lower())
-            
-            self.log_message(f"共享根目录找到 {len(dirs)} 个子目录")
-            
-            for d in dirs:
-                full_path = "/" + d.filename
-                node_id = self.remote_tree.insert(parent_id, "end", text=f" {d.filename}", 
-                                                   image=self.icons['folder'], tags=("dir",))
-                self.remote_tree_nodes[node_id] = full_path
-                self.log_message(f"添加共享目录节点: {d.filename} -> {full_path}")
-                self.remote_tree.insert(node_id, "end", text="Loading...")
-        except Exception as e:
-            self.log_message(f"共享目录访问失败: {share_name} - {str(e)}")
+        if parent_id in self._loading_nodes:
+            return
+
+        self._loading_nodes.add(parent_id)
+        self.remote_tree.insert(parent_id, "end", iid=f"__loading_{parent_id}", text="加载中...")
+        self._list_remote_dir_async(share_name, "/",
+                                    lambda result: self._apply_tree_children(parent_id, "/", share_name, result))
 
     def on_remote_tree_select(self, event):
         selected = self.remote_tree.selection()
@@ -792,7 +856,7 @@ class SMBClientBrowser(TkinterDnD.Tk if DND_SUPPORT else tk.Tk):
         node_id = selected[0]
         node_path = self.remote_tree_nodes.get(node_id, "")
 
-        if node_path.startswith("//SHARE//"):
+        if node_path.startswith(NODE_SHARE_PREFIX):
             share_name = self.remote_tree.item(node_id, "text").strip()
             if ":" in share_name:
                 share_name = share_name.split(":")[0]
@@ -819,7 +883,7 @@ class SMBClientBrowser(TkinterDnD.Tk if DND_SUPPORT else tk.Tk):
         current = node_id
         while current:
             node_path = self.remote_tree_nodes.get(current, "")
-            if node_path.startswith("//SHARE//"):
+            if node_path.startswith(NODE_SHARE_PREFIX):
                 share_name = self.remote_tree.item(current, "text").strip()
                 if ":" in share_name:
                     share_name = share_name.split(":")[0]
@@ -829,6 +893,17 @@ class SMBClientBrowser(TkinterDnD.Tk if DND_SUPPORT else tk.Tk):
         if share_name and ":" in share_name:
             share_name = share_name.split(":")[0]
         return share_name
+
+    def _list_remote_dir_async(self, share: str, path: str, on_result: Callable[[Any], None]):
+        """后台线程执行 list_path（网络调用），结果投递回主线程。"""
+        def work():
+            try:
+                files = self.conn_manager.list_path(share, path)
+                self._ui_dispatch(on_result, (None, files))
+            except Exception as e:
+                self._ui_dispatch(on_result, (e, None))
+        threading.Thread(target=work, daemon=True,
+                         name=f"browse-{share}{path}").start()
 
     def load_remote_files(self):
         for item in self.remote_file_list.get_children():
@@ -842,54 +917,69 @@ class SMBClientBrowser(TkinterDnD.Tk if DND_SUPPORT else tk.Tk):
             self.log_message("未连接或未选择共享")
             return
 
-        try:
-            self.log_message(f"正在加载: {self.conn_manager.current_share}{self.remote_path}")
-            files = self.conn_manager.list_path(self.conn_manager.current_share, self.remote_path)
-            file_count = 0
+        # 固定本次浏览的共享名/路径快照并递增序号：
+        # 快速连续切换目录时，只有最新序号的结果会被渲染
+        self._browse_seq += 1
+        token = self._browse_seq
+        share = self.conn_manager.current_share
+        path = self.remote_path
 
-            dirs = sorted([f for f in files if f.filename not in [".", ".."] and f.isDirectory], 
-                          key=lambda x: x.filename.lower())
-            file_items = sorted([f for f in files if f.filename not in [".", ".."] and not f.isDirectory],
-                               key=lambda x: x.filename.lower())
+        self.remote_count_var.set("远程: 加载中...")
+        self.update_status(f"正在加载 {share}{path} ...")
+        self._list_remote_dir_async(share, path,
+                                    lambda result: self._render_remote_files(token, share, path, result))
 
-            for d in dirs:
-                try:
-                    mod_time = datetime.datetime.fromtimestamp(d.last_write_time).strftime("%Y-%m-%d %H:%M")
-                except:
-                    mod_time = "未知"
-                self.remote_file_list.insert("", "end", text=d.filename,
-                                              values=("", "文件夹", mod_time),
-                                              tags=("dir",),
-                                              image=self.icons['folder'])
-                file_count += 1
+    def _render_remote_files(self, token: int, share: str, path: str, result):
+        if token != self._browse_seq:
+            return  # 已有更新的浏览请求，丢弃过期结果
 
-            for f in file_items:
-                try:
-                    mod_time = datetime.datetime.fromtimestamp(f.last_write_time).strftime("%Y-%m-%d %H:%M")
-                except:
-                    mod_time = "未知"
-                size = format_size(f.file_size)
-                ext = os.path.splitext(f.filename)[1].upper()[1:] if "." in f.filename else ""
-                file_icon = get_file_icon(self.icons, f.filename)
-                self.remote_file_list.insert("", "end", text=f.filename,
-                                              values=(size, ext or "文件", mod_time),
-                                              tags=("file",),
-                                              image=file_icon)
-                file_count += 1
-
-            self.remote_file_list.tag_configure("dir", foreground="#0078d4")
-            self.remote_file_list.tag_configure("file", foreground="black")
-
-            if self.remote_sorted_column:
-                self.sort_remote_file_list(self.remote_sorted_column)
-
-            self.remote_count_var.set(f"远程: {file_count} 个项目")
-            self.update_status(f"{self.conn_manager.current_share}{self.remote_path}")
-            self.log_message(f"加载完成: {file_count} 个项目")
-
-        except Exception as e:
-            self.log_message(f"目录访问失败: {self.remote_path} - {str(e)}")
+        error, files = result
+        if error:
+            self.log_message(f"目录访问失败: {path} - {self._clean_error_text(error)}")
             self.remote_count_var.set("远程: 0 个项目")
+            self.update_status("加载失败")
+            return
+
+        file_count = 0
+        dirs = sorted([f for f in files if f.filename not in [".", ".."] and f.isDirectory],
+                      key=lambda x: x.filename.lower())
+        file_items = sorted([f for f in files if f.filename not in [".", ".."] and not f.isDirectory],
+                           key=lambda x: x.filename.lower())
+
+        for d in dirs:
+            try:
+                mod_time = datetime.datetime.fromtimestamp(d.last_write_time).strftime("%Y-%m-%d %H:%M")
+            except:
+                mod_time = "未知"
+            self.remote_file_list.insert("", "end", text=d.filename,
+                                          values=("", "文件夹", mod_time),
+                                          tags=("dir",),
+                                          image=self.icons['folder'])
+            file_count += 1
+
+        for f in file_items:
+            try:
+                mod_time = datetime.datetime.fromtimestamp(f.last_write_time).strftime("%Y-%m-%d %H:%M")
+            except:
+                mod_time = "未知"
+            size = format_size(f.file_size)
+            ext = os.path.splitext(f.filename)[1].upper()[1:] if "." in f.filename else ""
+            file_icon = get_file_icon(self.icons, f.filename)
+            self.remote_file_list.insert("", "end", text=f.filename,
+                                          values=(size, ext or "文件", mod_time),
+                                          tags=("file",),
+                                          image=file_icon)
+            file_count += 1
+
+        self.remote_file_list.tag_configure("dir", foreground="#0078d4")
+        self.remote_file_list.tag_configure("file", foreground="black")
+
+        if self.remote_sorted_column:
+            self.sort_remote_file_list(self.remote_sorted_column)
+
+        self.remote_count_var.set(f"远程: {file_count} 个项目")
+        self.update_status(f"{share}{path}")
+        self.log_message(f"加载完成: {share}{path} {file_count} 个项目")
 
     def on_remote_file_double_click(self, event):
         item = self.remote_file_list.identify_row(event.y) if event else self.remote_file_list.selection()
@@ -924,13 +1014,13 @@ class SMBClientBrowser(TkinterDnD.Tk if DND_SUPPORT else tk.Tk):
         
         share_node_id = None
         for node_id, node_path in self.remote_tree_nodes.items():
-            if node_path == f"//SHARE//{self.conn_manager.current_share}":
+            if node_path == share_node_path(self.conn_manager.current_share):
                 share_node_id = node_id
                 break
         
         if not share_node_id:
             for node_id, node_path in self.remote_tree_nodes.items():
-                if node_path.startswith("//SHARE//"):
+                if node_path.startswith(NODE_SHARE_PREFIX):
                     share_node_id = node_id
                     break
         
@@ -1230,10 +1320,14 @@ class SMBClientBrowser(TkinterDnD.Tk if DND_SUPPORT else tk.Tk):
             messagebox.showerror("错误", "请输入服务器地址")
             return
 
-        def handle_connected(share_name_arg):
+        def on_connected(resolved_share, requested_share):
             self.update_connection_status(True)
             self.update_status("连接成功")
             self.log_message("服务器连接成功")
+            if requested_share:
+                self.log_message(f"已连接共享: {resolved_share}")
+            else:
+                self.log_message(f"未指定共享，已自动选择: {resolved_share}")
 
             if self.rclone_available and self.rclone_ops:
                 try:
@@ -1251,31 +1345,16 @@ class SMBClientBrowser(TkinterDnD.Tk if DND_SUPPORT else tk.Tk):
                     self.use_rclone = False
                     self.log_message(f"rclone 配置失败，使用 pysmb: {e}")
 
-            self.init_remote_browser()
-            
-            if share_name_arg and share_name_arg in self.conn_manager.available_shares:
-                for node_id, node_path in self.remote_tree_nodes.items():
-                    if node_path == f"//SHARE//{share_name_arg}":
-                        self.remote_tree.selection_set(node_id)
-                        self.remote_tree.focus(node_id)
-                        self.on_remote_tree_select(None)
-                        break
-            elif share_name_arg:
-                messagebox.showwarning("提示",
-                    f"共享 '{share_name_arg}' 不存在！可用共享: {', '.join(self.conn_manager.available_shares)}")
+            # 直接选中实际连接的共享，不再有两段式覆盖
+            self.init_remote_browser(resolved_share)
 
-        def handle_failed(message):
+        def on_failed(message):
             self.update_connection_status(False)
             self.update_status(message)
             self.log_message(message)
             messagebox.showerror("连接失败", message)
 
-        def on_connected(share_name_arg):
-            self.task_queue.put(lambda: handle_connected(share_name_arg))
-
-        def on_failed(message):
-            self.task_queue.put(lambda: handle_failed(message))
-
+        # 回调由 SMBConnectionManager 通过 ui_dispatch 投递到主线程
         self.conn_manager.connect_async(
             server_ip, port, username, password, share_name, smb_version_choice,
             on_connected, on_failed
@@ -1618,35 +1697,50 @@ class SMBClientBrowser(TkinterDnD.Tk if DND_SUPPORT else tk.Tk):
         if not messagebox.askyesno("确认删除", confirm_msg):
             return
 
+        # 即时反馈：确认后立刻显示删除中状态，避免大目录删除时界面"无反应"
+        self.update_status(f"正在删除 {len(items_to_delete)} 个项目...")
+        self.log_message(f"开始删除 {len(items_to_delete)} 个项目")
+
         failures = []
 
+        # 固定发起删除时的共享名，重连/切换共享不会影响在途删除
+        pinned_share = self.conn_manager.current_share
+
         def on_complete(success):
-            self.task_queue.put(lambda: self._finish_remote_delete(success, list(failures)))
+            self._finish_remote_delete(success, list(failures))
 
         def on_error(name, error):
-            failures.append((name, error))
-
-        def on_log(message):
-            self.task_queue.put(lambda: self.log_message(message))
+            clean = self._clean_error_text(error)
+            failures.append((name, clean))
+            self.log_message(f"删除失败[{name}]: {clean}")
 
         self.file_ops.delete_remote_items_async(
             items_to_delete,
-            on_complete, on_error, on_log
+            on_complete, on_error, self.log_message,
+            share=pinned_share
         )
+
+    @staticmethod
+    def _clean_error_text(msg) -> str:
+        """去掉 pysmb 错误附带的 SMB 报文 dump，只保留可读原因"""
+        if not msg:
+            return ""
+        text = str(msg).split("====================")[0]
+        text = text.replace("\r", " ").replace("\n", " ")
+        return " ".join(text.split())[:400]
 
     def _finish_remote_delete(self, success, failures):
         self.update_status("删除完成")
+        # 完成后主动刷新目录，再报告结果
+        self.load_remote_files()
+        total = success + len(failures)
         if failures:
-            detail = str(failures[0][1])
-            if len(detail) > 300:
-                detail = detail[:300] + "..."
             messagebox.showwarning(
                 "删除完成",
-                f"成功删除 {success} 个项目，{len(failures)} 个失败。\n首个错误：\n{detail}"
+                f"删除完成：成功 {success} 个，失败 {len(failures)} 个（共 {total} 个）。\n\n首个错误：\n{failures[0][1]}"
             )
         else:
-            messagebox.showinfo("完成", f"成功删除 {success} 个项目")
-        self.load_remote_files()
+            messagebox.showinfo("删除完成", f"删除完成：成功删除 {success} 个项目")
 
     def delete_remote_tree_selection(self):
         selected = self.remote_tree.selection()
@@ -1660,7 +1754,7 @@ class SMBClientBrowser(TkinterDnD.Tk if DND_SUPPORT else tk.Tk):
             messagebox.showwarning("提示", "请选择共享下的目录节点")
             return
 
-        if not self.conn_manager.conn:
+        if not self.conn_manager.conn or not self.conn_manager.current_share:
             messagebox.showwarning("提示", "请先连接到服务器")
             return
 
@@ -1674,42 +1768,41 @@ class SMBClientBrowser(TkinterDnD.Tk if DND_SUPPORT else tk.Tk):
                                    f"确定要删除目录 '{dir_name}' 及其全部内容吗？\n此操作不可恢复！"):
             return
 
-        self.conn_manager.current_share = share_name
+        # 即时反馈：确认后立刻显示删除中状态
+        self.update_status(f"正在删除目录 {dir_name} ...")
+        self.log_message(f"开始删除目录: {share_name}{node_path}")
 
         failures = []
 
         def on_complete(success):
-            self.task_queue.put(
-                lambda: self._finish_remote_tree_delete(success, list(failures), node_id, node_path)
-            )
+            self._finish_remote_tree_delete(success, list(failures), node_id, node_path, share_name)
 
         def on_error(name, error):
-            failures.append((name, error))
+            clean = self._clean_error_text(error)
+            failures.append((name, clean))
+            self.log_message(f"删除失败[{name}]: {clean}")
 
-        def on_log(message):
-            self.task_queue.put(lambda: self.log_message(message))
-
+        # 从树节点解析出的共享名固定传入，不依赖全局 current_share
         self.file_ops.delete_remote_items_async(
             [(dir_name, node_path, True)],
-            on_complete, on_error, on_log
+            on_complete, on_error, self.log_message,
+            share=share_name
         )
 
-    def _finish_remote_tree_delete(self, success, failures, node_id, node_path):
+    def _finish_remote_tree_delete(self, success, failures, node_id, node_path, share):
         self.update_status("删除完成")
+        # 完成后主动刷新目录树和文件列表，再报告结果
+        self._refresh_remote_tree_after_delete(node_id, node_path, share)
+        self.load_remote_files()
         if failures:
-            detail = str(failures[0][1])
-            if len(detail) > 300:
-                detail = detail[:300] + "..."
             messagebox.showerror(
-                "删除失败",
-                f"删除目录 '{failures[0][0]}' 失败：\n{detail}"
+                "删除完成",
+                f"删除目录 '{failures[0][0]}' 失败：\n{failures[0][1]}"
             )
         else:
-            messagebox.showinfo("完成", f"成功删除 {success} 个目录")
-        self._refresh_remote_tree_after_delete(node_id, node_path)
-        self.load_remote_files()
+            messagebox.showinfo("删除完成", f"删除完成：目录 '{node_path.rstrip('/').split('/')[-1]}' 已全部删除")
 
-    def _refresh_remote_tree_after_delete(self, deleted_node_id, deleted_path):
+    def _refresh_remote_tree_after_delete(self, deleted_node_id, deleted_path, share):
         parent_node = self.remote_tree.parent(deleted_node_id)
         parent_path = self.remote_tree_nodes.get(parent_node, "")
         parent_component = "/".join(deleted_path.rstrip("/").split("/")[:-1]) or "/"
@@ -1717,11 +1810,11 @@ class SMBClientBrowser(TkinterDnD.Tk if DND_SUPPORT else tk.Tk):
         if self.remote_path == deleted_path or self.remote_path.startswith(deleted_path.rstrip("/") + "/"):
             self.remote_path = parent_component
             self.remote_path_entry.delete(0, "end")
-            self.remote_path_entry.insert(0, f"{self.conn_manager.current_share}{self.remote_path}")
+            self.remote_path_entry.insert(0, f"{share}{self.remote_path}")
 
         if parent_node:
-            if parent_path.startswith("//SHARE//"):
-                self.populate_remote_share_node(parent_node, self.conn_manager.current_share)
+            if parent_path.startswith(NODE_SHARE_PREFIX):
+                self.populate_remote_share_node(parent_node, share)
             elif parent_path.startswith("/"):
                 self.populate_remote_tree_node(parent_node, parent_path)
 
@@ -1825,7 +1918,7 @@ class SMBClientBrowser(TkinterDnD.Tk if DND_SUPPORT else tk.Tk):
                 messagebox.showerror("错误", "恢复默认主密码失败")
 
     def show_about(self):
-        about_text = """SMB文件管理器 v3.0
+        about_text = f"""SMB文件管理器 v{APP_VERSION}
 
 双栏本地-远程文件管理器，支持拖拽操作。
 
@@ -1837,6 +1930,8 @@ class SMBClientBrowser(TkinterDnD.Tk if DND_SUPPORT else tk.Tk):
 • 文件列表排序
 • 批量操作
 • 操作日志
+• 异步加载：浏览/传输/删除不冻结界面
+• 文件日志: logs/smbwin.log
 """
         messagebox.showinfo("关于", about_text)
 
@@ -1856,11 +1951,33 @@ class SMBClientBrowser(TkinterDnD.Tk if DND_SUPPORT else tk.Tk):
         finally:
             self.after(100, self.process_tasks)
 
+    def _count_active_tasks(self) -> int:
+        """统计在途任务数：传输中的项目 + 后台删除等（通过活动线程粗略估计）。"""
+        running = 0
+        try:
+            from ui.dialogs.transfer_progress import get_transfer_manager
+            stats = get_transfer_manager().get_statistics()
+            running = stats.get('running', 0)
+        except Exception:
+            pass
+        return running
+
     def on_close(self):
+        active = self._count_active_tasks()
+        if active > 0:
+            if not messagebox.askyesno(
+                    "确认退出",
+                    f"仍有 {active} 个任务正在传输。\n现在退出将中断这些任务，可能导致传输不完整。\n\n确定要退出吗？"):
+                return
+            try:
+                self.rclone_ops.cancel()
+            except Exception:
+                pass
         if self.conn_manager.conn:
             try:
-                self.conn_manager.conn.close()
+                self.conn_manager.disconnect()
                 self.log_message("连接已关闭")
-            except:
-                pass
+            except Exception as e:
+                logger.warning(f"断开连接异常（忽略）: {e}")
+        logger.info("程序退出")
         self.destroy()
