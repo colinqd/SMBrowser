@@ -44,9 +44,13 @@ def test_core_widgets_exist(app):
 
 
 def test_task_queue_dispatch(app):
-    # 调度链核心：投递任务 → update() 处理 → 状态栏生效
+    # 调度链核心：投递任务 → process_tasks 的 after(100) 轮询处理 → 状态栏生效。
+    # update() 不会等待未到期的定时器，这里轮询等待而非假设恰好到期。
     app.task_queue.put(lambda: app.update_status("SMOKE_TEST_OK"))
-    app.update()
+    deadline = time.time() + 2.0
+    while time.time() < deadline and app.status_var.get() != "SMOKE_TEST_OK":
+        app.update()
+        time.sleep(0.01)
     assert app.status_var.get() == "SMOKE_TEST_OK"
 
 

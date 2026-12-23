@@ -1,6 +1,6 @@
 """集中管理项目内的魔法字符串与版本号。"""
 
-APP_VERSION = "3.2.1"
+APP_VERSION = "3.2.2"
 
 # 远程目录树的特殊节点路径标记
 NODE_SERVER_ROOT = "//SERVER_ROOT//"

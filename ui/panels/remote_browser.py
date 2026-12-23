@@ -171,10 +171,15 @@ class RemoteBrowserPanel:
 
         if not self.remote_tree.exists(parent_id):
             return
-        if self.remote_tree_nodes.get(parent_id, path) != path:
+        # 共享节点的存储值是 //SHARE//name 标记，普通目录节点才是真实路径；
+        # 之前统一拿 path 比对会让共享节点的加载结果永远被丢弃（树停在 Loading）
+        stored_path = self.remote_tree_nodes.get(parent_id)
+        if stored_path is None:
+            return
+        if stored_path != path and stored_path != share_node_path(share):
             return  # 节点路径已变化，丢弃过期结果
 
-        error, dirs = result
+        error, entries = result
         if error:
             self.log_message(f"远程目录访问失败: {path} - {clean_error_text(error)}")
             return
@@ -183,6 +188,11 @@ class RemoteBrowserPanel:
             if child in self.remote_tree_nodes:
                 del self.remote_tree_nodes[child]
             self.remote_tree.delete(child)
+
+        # 只保留子目录，过滤 . / .. 与普通文件（旧实现会把它们也当文件夹插入）
+        dirs = sorted(
+            [f for f in entries if f.filename not in (".", "..") and f.isDirectory],
+            key=lambda x: x.filename.lower())
 
         for d in dirs:
             full_path = path.rstrip("/") + "/" + d.filename
